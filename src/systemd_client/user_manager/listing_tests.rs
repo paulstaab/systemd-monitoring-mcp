@@ -1,0 +1,208 @@
+//! Exercises actual property requests against a synthetic manager over a D-Bus channel.
+
+use std::sync::{Arc, Mutex};
+
+use zbus::{Guid, Variant, connection::socket::Channel};
+
+use super::*;
+
+type PropertyReads = Arc<Mutex<Vec<(String, String)>>>;
+
+/// Runs a manager fixture and records the exact unit paths and properties read by the client.
+async fn fake_manager(
+    units: &[(&str, &str, u64, u64)],
+) -> (Connection, PropertyReads, tokio::task::JoinHandle<()>) {
+    let (client_socket, server_socket) = Channel::pair();
+    let guid = Guid::generate();
+    let client = Builder::authenticated_socket(client_socket, guid.clone())
+        .p2p()
+        .build()
+        .await
+        .unwrap();
+    let mut messages = Builder::authenticated_socket(server_socket, guid)
+        .p2p()
+        .build_message_stream()
+        .await
+        .unwrap();
+    let server = Connection::from(&messages);
+
+    let mut schedules = HashMap::new();
+    let records = units
+        .iter()
+        .enumerate()
+        .map(|(index, (unit, state, next, last))| {
+            let path = OwnedObjectPath::try_from(format!("{MANAGER_PATH}/unit/{index}")).unwrap();
+            schedules.insert(path.as_str().to_owned(), ((*unit).to_owned(), *next, *last));
+            (
+                (*unit).to_owned(),
+                String::new(),
+                "loaded".to_owned(),
+                (*state).to_owned(),
+                "running".to_owned(),
+                String::new(),
+                path,
+                0,
+                String::new(),
+                OwnedObjectPath::try_from("/").unwrap(),
+            )
+        })
+        .collect::<Vec<ListUnitRecord>>();
+
+    let reads = PropertyReads::default();
+    let recorded = reads.clone();
+    let task = tokio::spawn(async move {
+        while let Some(message) = messages.next().await {
+            let message = message.unwrap();
+            let header = message.header();
+            match header.member().unwrap().as_str() {
+                "ListUnits" => server.reply(&header, &records).await.unwrap(),
+                "Get" => {
+                    let path = header.path().unwrap().as_str();
+                    let (unit, next, last) = &schedules[path];
+                    let body = message.body();
+                    let (interface, property): (&str, &str) = body.deserialize().unwrap();
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push((unit.clone(), property.to_owned()));
+                    let value = match (interface, property) {
+                        (UNIT, "UnitFileState") => Variant::new("enabled"),
+                        (UNIT, "ActiveEnterTimestamp") => Variant::new(1_000_000_u64),
+                        (SERVICE, "MainPID") => Variant::new(100_u32),
+                        (SERVICE, "ExecMainStatus") => Variant::new(0_i32),
+                        (SERVICE | TIMER, "Result") => Variant::new("success"),
+                        (TIMER, "NextElapseUSecRealtime") => Variant::new(*next),
+                        (TIMER, "LastTriggerUSec") => Variant::new(*last),
+                        (TIMER, "Unit") => Variant::new("target.service"),
+                        (TIMER, "Persistent") => Variant::new(true),
+                        other => panic!("unexpected property {other:?}"),
+                    };
+                    server.reply(&header, &value).await.unwrap();
+                }
+                other => panic!("unexpected D-Bus method {other}"),
+            }
+        }
+    });
+    (client, reads, task)
+}
+
+/// Verifies that matching and truncated services only trigger reads on the selected row.
+#[tokio::test]
+async fn service_enrichment_reads_only_the_selected_page() {
+    let (connection, reads, task) = fake_manager(&[
+        ("app-b.service", "active", 0, 0),
+        ("app-a.service", "ACTIVE", 0, 0),
+        ("app-c.service", "failed", 0, 0),
+        ("other.service", "active", 0, 0),
+    ])
+    .await;
+    let query = ServiceListQuery {
+        scope: UnitScope::User,
+        account: Some("apps".to_owned()),
+        state_filter: Some("active".to_owned()),
+        name_contains_filter: Some("app".to_owned()),
+        limit: 1,
+        summary_enabled: false,
+    };
+    let page = tokio::time::timeout(QUERY_TIMEOUT, list_services(&connection, "apps", &query))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((page.total, page.returned, page.truncated), (2, 1, true));
+    assert_eq!(page.rows[0].unit, "app-a.service");
+    assert_eq!(page.rows[0].main_pid, Some(100));
+    let reads = reads.lock().unwrap();
+    assert_eq!(reads.len(), 5);
+    assert!(reads.iter().all(|(unit, _)| unit == "app-a.service"));
+    task.abort();
+}
+
+/// Verifies timestamp-dependent timer selection and ensures other reads are limited to the page.
+#[tokio::test]
+async fn timer_enrichment_reads_only_selection_fields_before_pagination() {
+    let (connection, reads, task) = fake_manager(&[
+        ("app-a.timer", "active", 1_000_000, 3_000_000),
+        ("app-b.timer", "active", 2_000_000, 2_000_000),
+        ("app-c.timer", "active", 0, 0),
+        ("app-d.timer", "inactive", 1_000_000, 1_000_000),
+        ("other.timer", "active", 1_000_000, 1_000_000),
+    ])
+    .await;
+    let cases = [
+        (
+            "next",
+            false,
+            None,
+            "app-b.timer",
+            4,
+            Some("NextElapseUSecRealtime"),
+        ),
+        (
+            "last",
+            false,
+            None,
+            "app-a.timer",
+            4,
+            Some("LastTriggerUSec"),
+        ),
+        (
+            "name",
+            true,
+            None,
+            "app-b.timer",
+            2,
+            Some("NextElapseUSecRealtime"),
+        ),
+        ("state", false, Some("active"), "app-c.timer", 3, None),
+    ];
+    for (sort, overdue_only, state, first, total, prefetch) in cases {
+        let query = TimerListQuery {
+            scope: UnitScope::User,
+            account: Some("apps".to_owned()),
+            limit: 1,
+            timer_state: state.map(str::to_owned),
+            name_contains: Some("app".to_owned()),
+            summary_enabled: false,
+            include_persistent: sort == "last",
+            overdue_only,
+            sort: sort.to_owned(),
+            order: if sort == "last" { "asc" } else { "desc" }.to_owned(),
+        };
+        let page = tokio::time::timeout(QUERY_TIMEOUT, list_timers(&connection, "apps", &query))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (page.total, page.returned, page.truncated),
+            (total, 1, true),
+            "{sort}"
+        );
+        assert_eq!(page.rows[0].unit, first, "{sort}");
+        assert_eq!(page.rows[0].persistent, (sort == "last").then_some(true));
+        assert_eq!(page.rows[0].trigger_unit.as_deref(), Some("target.service"));
+
+        let reads = std::mem::take(&mut *reads.lock().unwrap());
+        for (unit, property) in &reads {
+            assert!(unit.starts_with("app-"));
+            if unit != first {
+                assert_eq!(
+                    prefetch,
+                    Some(property.as_str()),
+                    "{sort} read {unit} {property}"
+                );
+            }
+        }
+        let other_reads = reads.iter().filter(|(unit, _)| unit != first).count();
+        let page_reads = reads.len() - other_reads;
+        assert_eq!(
+            other_reads,
+            if prefetch.is_some() {
+                if overdue_only { 2 } else { 3 }
+            } else {
+                0
+            }
+        );
+        assert_eq!(page_reads, if sort == "last" { 6 } else { 5 });
+    }
+    task.abort();
+}

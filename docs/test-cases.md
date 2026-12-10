@@ -197,3 +197,6 @@ Case 2 — network access with a valid token, including a malicious client or ru
 - For each systemd tool, omit scope or use both scope and verify that the call is rejected.
 - Compare complete errors from an unconfigured account, failed account lookup, failed socket connection, and D-Bus authorization failure. Check that the unconfigured account never reaches lookup or connection.
 - Check that the selected-account status performs live reads, leaves transition history empty, and distinguishes a missing unit on an available manager from an unavailable manager.
+
+- Query a selected account with matching and nonmatching service rows and a one-row limit. Verify that only the returned row gets property reads and that the total includes all matches.
+- For selected timers, verify that name and state filters precede property reads. For next/last sorts and overdue filtering, verify that only the required timestamps are read before pagination, missing timestamps still sort last, and output-only properties are read only for returned rows.

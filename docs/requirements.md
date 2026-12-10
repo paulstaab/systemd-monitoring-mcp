@@ -90,6 +90,7 @@ User manager selection:
 - An unconfigured account, failed lookup, missing or unreachable socket, D-Bus connection or authorization failure, or selected-manager deadline expiry must return `user_scope_unavailable` with message `Requested user scope is unavailable` and empty details. Failure-specific diagnostics belong in server logs.
 - Selected user records include `account` in detailed and summary output. Listings identify the selected account even if filters leave no rows.
 - Selected managers are queried live using read-only D-Bus methods and individual property reads. Existing listing filters and result limits apply. Selected-account unit status reports live unit and dependency state and returns an empty `recent_transitions` array because journal access is outside account selection.
+- Selected-account listings must apply filters available from `ListUnits` before reading unit properties. Reads used only for the output occur after pagination. Timer sorts or filters that depend on a timestamp may read that timestamp for eligible candidates before pagination.
 
 `list_services` behavior:
 - Must return only `*.service` units.

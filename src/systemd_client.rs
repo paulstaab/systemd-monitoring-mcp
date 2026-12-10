@@ -14,6 +14,10 @@ use thiserror::Error;
 use tracing::warn;
 use zbus::{Connection, OwnedObjectPath, Proxy};
 
+use crate::domain::{
+    responses::Pagination,
+    tools::{ServiceListQuery, TimerItem, TimerListQuery},
+};
 use crate::errors::AppError;
 
 mod user_manager;
@@ -176,6 +180,26 @@ struct RawUnit {
     unit_path: OwnedObjectPath,
 }
 
+impl RawUnit {
+    /// Converts the manager's ListUnits fields to a service row before property enrichment.
+    fn into_service_status(self, scope: UnitScope) -> UnitStatus {
+        UnitStatus {
+            account: None,
+            unit: self.name,
+            scope: scope.as_str().to_string(),
+            description: self.description,
+            load_state: self.load_state,
+            active_state: self.active_state,
+            sub_state: self.sub_state,
+            unit_file_state: None,
+            since_utc: None,
+            main_pid: None,
+            exec_main_status: None,
+            result: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct ServiceDetails {
     unit_file_state: Option<String>,
@@ -292,30 +316,29 @@ pub trait UnitProvider: Send + Sync {
     /// Implementations should prefer returning partial records with nullable fields
     /// over failing the full request when enrichment data is unavailable.
     async fn list_timer_units(&self, scope: UnitScope) -> Result<Vec<TimerStatus>, AppError>;
-    /// Lists services from the requested account when supported by the adapter.
-    ///
-    /// An omitted account uses the existing manager for the given scope.
+    /// Returns the filtered service page for the requested manager.
+    /// The default implementation supports the system and process session buses.
     async fn list_service_units_for_account(
         &self,
-        scope: UnitScope,
-        account: Option<&str>,
-    ) -> Result<Vec<UnitStatus>, AppError> {
-        if account.is_some() {
+        query: &ServiceListQuery,
+    ) -> Result<Pagination<UnitStatus>, AppError> {
+        if query.account.is_some() {
             return Err(user_manager::unavailable());
         }
-        self.list_service_units(scope).await
+        Ok(query.select_page(self.list_service_units(query.scope).await?))
     }
 
-    /// Lists timers from the requested account, or the existing manager when omitted.
+    /// Returns the filtered timer page using a single reference time for timer calculations.
+    /// The default implementation supports the system and process session buses.
     async fn list_timer_units_for_account(
         &self,
-        scope: UnitScope,
-        account: Option<&str>,
-    ) -> Result<Vec<TimerStatus>, AppError> {
-        if account.is_some() {
+        query: &TimerListQuery,
+    ) -> Result<Pagination<TimerItem>, AppError> {
+        if query.account.is_some() {
             return Err(user_manager::unavailable());
         }
-        self.list_timer_units(scope).await
+        let timers = self.list_timer_units(query.scope).await?;
+        Ok(query.select_page(timers, Utc::now()))
     }
 
     /// Inspects a service in the requested account, or preserves legacy status when omitted.
@@ -729,32 +752,31 @@ impl UnitProvider for DbusSystemdClient {
         );
         Ok(value)
     }
-    /// Lists live services on an allowlisted account bus or delegates to legacy scope routing.
+    /// Selects a service page before enrichment on an allowlisted account bus.
     async fn list_service_units_for_account(
         &self,
-        scope: UnitScope,
-        account: Option<&str>,
-    ) -> Result<Vec<UnitStatus>, AppError> {
-        let Some(account) = account else {
-            return self.list_service_units(scope).await;
+        query: &ServiceListQuery,
+    ) -> Result<Pagination<UnitStatus>, AppError> {
+        let Some(account) = query.account.as_deref() else {
+            return Ok(query.select_page(self.list_service_units(query.scope).await?));
         };
         user_manager::query(&self.user_accounts, account, |connection| async move {
-            user_manager::list_services(&connection, account).await
+            user_manager::list_services(&connection, account, query).await
         })
         .await
     }
 
-    /// Lists live timers on an allowlisted account bus or delegates to legacy scope routing.
+    /// Reads timer selection fields first, then enriches the selected page from the same bus.
     async fn list_timer_units_for_account(
         &self,
-        scope: UnitScope,
-        account: Option<&str>,
-    ) -> Result<Vec<TimerStatus>, AppError> {
-        let Some(account) = account else {
-            return self.list_timer_units(scope).await;
+        query: &TimerListQuery,
+    ) -> Result<Pagination<TimerItem>, AppError> {
+        let Some(account) = query.account.as_deref() else {
+            let timers = self.list_timer_units(query.scope).await?;
+            return Ok(query.select_page(timers, Utc::now()));
         };
         user_manager::query(&self.user_accounts, account, |connection| async move {
-            user_manager::list_timers(&connection, account).await
+            user_manager::list_timers(&connection, account, query).await
         })
         .await
     }
@@ -863,20 +885,7 @@ fn map_and_sort_service_units(raw_units: Vec<RawUnit>, scope: UnitScope) -> Vec<
     let mut units: Vec<UnitStatus> = raw_units
         .into_iter()
         .filter(|unit| unit.name.ends_with(".service"))
-        .map(|unit| UnitStatus {
-            account: None,
-            unit: unit.name,
-            scope: scope.as_str().to_string(),
-            description: unit.description,
-            load_state: unit.load_state,
-            active_state: unit.active_state,
-            sub_state: unit.sub_state,
-            unit_file_state: None,
-            since_utc: None,
-            main_pid: None,
-            exec_main_status: None,
-            result: None,
-        })
+        .map(|unit| unit.into_service_status(scope))
         .collect();
 
     units.sort_by(|left, right| left.unit.cmp(&right.unit));

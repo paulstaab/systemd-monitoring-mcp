@@ -37,11 +37,15 @@ The unit path comes from `GetUnit` or `ListUnits`. For example, the path for `au
 | `org.freedesktop.systemd1.Service` | `MainPID`, `ExecMainStatus`, `Result` |
 | `org.freedesktop.systemd1.Timer` | `NextElapseUSecRealtime`, `LastTriggerUSec`, `Unit`, `Persistent`, `Result` |
 
-The existing `GetUnit` permission can be reused. Add `ListUnits` and `Properties.Get`, and retain `Hello` and solicited replies. The selected-account client uses uncached property reads with bus activation disabled. Its setup requires no `AddMatch`, `GetNameOwner`, `Introspect`, `Properties.GetAll`, or manager socket access.
+The selected-account client uses uncached property reads with bus activation disabled. Its setup requires no `AddMatch`, `GetNameOwner`, `Introspect`, `Properties.GetAll`, or manager socket access.
 
-Standard D-Bus XML policy matches message headers. It cannot match the two arguments to `Properties.Get` or express a unit-path prefix with `send_path`. For a fixed inventory, generate exact-path `Get` rules for the monitored units and their inspected dependencies. For dynamic listings across all loaded service and timer units, a destination/interface/member rule without `send_path` covers their changing paths and grants `Get` for other systemd properties too. Scope the rule to `monitoring-mcp` on the intended account bus. [D-Bus XML policy reference](https://dbus.freedesktop.org/doc/dbus-daemon.1.html) · [systemd D-Bus API](https://www.freedesktop.org/software/systemd/man/256/org.freedesktop.systemd1.html)
+### Property disclosure on mts11
 
-The minimum outgoing method rules for dynamic listings are:
+**Use direct D-Bus property access only if the deployment accepts disclosure of other readable properties on every object it grants.** Standard D-Bus XML policy matches message headers. It cannot match the interface and property arguments to `Properties.Get`. Even a rule limited to an exact service object permits other readable properties on that object, including its configured `Environment` values. A rule with no object path would extend that access to all objects owned by the systemd destination. [D-Bus XML policy reference](https://dbus.freedesktop.org/doc/dbus-daemon.1.html) · [systemd D-Bus API](https://www.freedesktop.org/software/systemd/man/262/org.freedesktop.systemd1.html)
+
+If `monitoring-mcp` may read only the fields in the table, leave direct `Properties.Get` access ungranted. That deployment needs a separate relay that validates the target object, interface, and property before reading the property on behalf of the monitoring identity. The current direct client does not implement a relay transport.
+
+If the maintainer accepts disclosure for particular objects, Ansible can generate exact `send_path` rules for those units and their inspected dependencies. A service listing with `"name_contains": "audiobookshelf.service"` can use this rule when Audiobookshelf is the only match. Listings that read properties on other units require additional approved paths. This example shows the fixed path for Audiobookshelf alongside the connection and manager method rules.
 
 ```xml
 <policy user="monitoring-mcp">
@@ -55,9 +59,9 @@ The minimum outgoing method rules for dynamic listings are:
          send_path="/org/freedesktop/systemd1" send_interface="org.freedesktop.systemd1.Manager"
          send_member="ListUnits"/>
   <allow send_type="method_call" send_destination="org.freedesktop.systemd1"
+         send_path="/org/freedesktop/systemd1/unit/audiobookshelf_2eservice"
          send_interface="org.freedesktop.DBus.Properties" send_member="Get"/>
 </policy>
 ```
-
 
 On a systemd host with the policy in place, the smoke script also checks selected-account service and timer listings when started as the monitoring identity with `SMOKE_USER_ACCOUNT=apps`. Use the example status call above to inspect Audiobookshelf.

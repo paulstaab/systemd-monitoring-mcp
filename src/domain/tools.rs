@@ -16,7 +16,8 @@ use crate::AppState;
 use crate::mcp::rpc::{json_rpc_invalid_params, json_rpc_method_not_found_with_data};
 
 pub use logs::build_log_query;
-pub use timers::{TimerItem, parse_timers_query_params, sort_timer_items};
+pub use services::ServiceListQuery;
+pub use timers::{TimerItem, TimerListQuery, parse_timers_query_params, sort_timer_items};
 
 #[derive(Debug, Deserialize)]
 struct ToolCallParams {

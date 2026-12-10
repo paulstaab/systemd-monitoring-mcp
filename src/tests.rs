@@ -395,27 +395,28 @@ impl UnitProvider for SelectedAccountProvider {
         })
     }
 
-    /// Labels a shared fixture with the exact selected account.
+    /// Labels a shared fixture with the exact selected account and returns its requested page.
     async fn list_service_units_for_account(
         &self,
-        scope: UnitScope,
-        account: Option<&str>,
-    ) -> Result<Vec<UnitStatus>, crate::errors::AppError> {
-        let mut rows = self.list_service_units(scope).await?;
-        rows[0].account = account.map(str::to_owned);
-        Ok(rows)
+        query: &crate::domain::tools::ServiceListQuery,
+    ) -> Result<crate::domain::responses::Pagination<UnitStatus>, crate::errors::AppError> {
+        let mut rows = self.list_service_units(query.scope).await?;
+        rows[0].account = query.account.clone();
+        Ok(query.select_page(rows))
     }
 
-    /// Labels a shared timer fixture with the exact selected account.
+    /// Labels a shared timer fixture with the exact selected account and returns its requested page.
     async fn list_timer_units_for_account(
         &self,
-        scope: UnitScope,
-        account: Option<&str>,
-    ) -> Result<Vec<TimerStatus>, crate::errors::AppError> {
-        let mut rows = self.list_timer_units(scope).await?;
-        rows[0].account = account.map(str::to_owned);
+        query: &crate::domain::tools::TimerListQuery,
+    ) -> Result<
+        crate::domain::responses::Pagination<crate::domain::tools::TimerItem>,
+        crate::errors::AppError,
+    > {
+        let mut rows = self.list_timer_units(query.scope).await?;
+        rows[0].account = query.account.clone();
         rows[0].result = Some("failed".to_owned());
-        Ok(rows)
+        Ok(query.select_page(rows, chrono::Utc::now()))
     }
 
     /// Uses the legacy status fixture and labels it only on an explicit selection.

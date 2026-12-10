@@ -3,25 +3,41 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 use crate::AppState;
-use crate::domain::responses::{generated_at_utc_string, paginate_rows, tool_success_response};
+use crate::domain::responses::{
+    Pagination, generated_at_utc_string, paginate_rows, tool_success_response,
+};
 use crate::domain::utils::{
     filter_services_by_name_contains, filter_services_by_state, monitoring_scope,
     normalize_name_contains, normalize_service_state, normalize_services_limit, sort_services,
 };
 use crate::errors::AppError;
 use crate::mcp::rpc::{app_error_to_json_rpc, json_rpc_invalid_params};
-use crate::systemd_client::UnitScope;
+use crate::systemd_client::{UnitScope, UnitStatus};
 
 use super::ServicesQueryParams;
 
 #[derive(Debug)]
-struct NormalizedServicesQuery {
-    scope: UnitScope,
-    account: Option<String>,
-    state_filter: Option<String>,
-    name_contains_filter: Option<String>,
-    limit: usize,
-    summary_enabled: bool,
+pub struct ServiceListQuery {
+    pub scope: UnitScope,
+    pub account: Option<String>,
+    pub(crate) state_filter: Option<String>,
+    pub(crate) name_contains_filter: Option<String>,
+    pub(crate) limit: usize,
+    pub(crate) summary_enabled: bool,
+}
+
+impl ServiceListQuery {
+    /// Selects the filtered, sorted page using fields available from ListUnits.
+    pub fn select_page(&self, services: Vec<UnitStatus>) -> Pagination<UnitStatus> {
+        let services = filter_services_by_state(services, self.state_filter.as_deref());
+        let mut services =
+            filter_services_by_name_contains(services, self.name_contains_filter.as_deref());
+        sort_services(
+            &mut services,
+            self.state_filter.as_deref() == Some("failed"),
+        );
+        paginate_rows(services, self.limit)
+    }
 }
 
 enum NormalizeServicesError {
@@ -94,7 +110,7 @@ fn build_service_summary(services: &[crate::systemd_client::UnitStatus]) -> Serv
 /// logic can execute against pre-validated values.
 fn normalize_services_query(
     arguments: Option<serde_json::Map<String, Value>>,
-) -> Result<NormalizedServicesQuery, NormalizeServicesError> {
+) -> Result<ServiceListQuery, NormalizeServicesError> {
     let query_params: ServicesQueryParams =
         serde_json::from_value(json!(arguments.unwrap_or_default()))
             .map_err(|_| NormalizeServicesError::InvalidParams)?;
@@ -108,7 +124,7 @@ fn normalize_services_query(
         normalize_services_limit(query_params.limit).map_err(NormalizeServicesError::Domain)?;
     let summary_enabled = query_params.summary.unwrap_or(false);
 
-    Ok(NormalizedServicesQuery {
+    Ok(ServiceListQuery {
         scope,
         account,
         state_filter,
@@ -121,7 +137,7 @@ fn normalize_services_query(
 /// Handles `list_services` tool execution.
 ///
 /// Parses tool arguments, validates filters/limits, and returns either detailed
-/// service rows or summary triage output.
+/// service rows or summary triage output from the provider-selected page.
 pub async fn handle_list_services(
     state: &AppState,
     id: Option<Value>,
@@ -135,20 +151,10 @@ pub async fn handle_list_services(
 
     match state
         .unit_provider
-        .list_service_units_for_account(normalized.scope, normalized.account.as_deref())
+        .list_service_units_for_account(&normalized)
         .await
     {
-        Ok(mut services) => {
-            services = filter_services_by_state(services, normalized.state_filter.as_deref());
-            services = filter_services_by_name_contains(
-                services,
-                normalized.name_contains_filter.as_deref(),
-            );
-
-            let failed_first = normalized.state_filter.as_deref() == Some("failed");
-            sort_services(&mut services, failed_first);
-
-            let page = paginate_rows(services, normalized.limit);
+        Ok(page) => {
             let mut content = serde_json::Map::from_iter([
                 ("total".to_string(), json!(page.total)),
                 ("returned".to_string(), json!(page.returned)),

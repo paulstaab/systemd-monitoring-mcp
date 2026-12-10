@@ -287,10 +287,12 @@ if [[ -n "${SMOKE_USER_ACCOUNT:-}" ]]; then
     selected_body="$(curl -sS -X POST \
       -H "Authorization: Bearer ${TOKEN}" \
       -H "Content-Type: application/json" \
-      -d "{\"jsonrpc\":\"2.0\",\"id\":172,\"method\":\"tools/call\",\"params\":{\"name\":\"${tool}\",\"arguments\":{\"scope\":\"${SMOKE_USER_ACCOUNT}\",\"limit\":5}}}" \
+      -d "{\"jsonrpc\":\"2.0\",\"id\":172,\"method\":\"tools/call\",\"params\":{\"name\":\"${tool}\",\"arguments\":{\"scope\":\"${SMOKE_USER_ACCOUNT}\",\"limit\":1}}}" \
       "${BASE_URL}/mcp")"
     assert_contains "$selected_body" '"structuredContent"' "$tool could not query the configured user manager"
     assert_contains "$selected_body" "\"account\":\"${SMOKE_USER_ACCOUNT}\"" "$tool did not identify the selected account"
+    [[ "$selected_body" =~ \"returned\":[01][,\}] ]] \
+      || fail "$tool did not respect the one-row limit"
   done
 fi
 

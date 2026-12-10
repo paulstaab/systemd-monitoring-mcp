@@ -4,13 +4,15 @@ use serde_json::{Value, json};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use crate::domain::responses::{generated_at_utc_string, paginate_rows, tool_success_response};
+use crate::domain::responses::{
+    Pagination, generated_at_utc_string, paginate_rows, tool_success_response,
+};
 use crate::domain::utils::{
     monitoring_scope, normalize_name_contains, normalize_timer_state, normalize_timers_limit,
     normalize_timers_order, normalize_timers_sort,
 };
 use crate::mcp::rpc::app_error_to_json_rpc;
-use crate::systemd_client::UnitScope;
+use crate::systemd_client::{TimerStatus, UnitScope};
 use crate::{AppState, errors::AppError};
 
 #[derive(Debug)]
@@ -27,17 +29,49 @@ pub struct TimersQueryParams {
 }
 
 #[derive(Debug)]
-struct NormalizedTimersQuery {
-    scope: UnitScope,
-    account: Option<String>,
-    limit: usize,
-    timer_state: Option<String>,
-    name_contains: Option<String>,
-    summary_enabled: bool,
-    include_persistent: bool,
-    overdue_only: bool,
-    sort: String,
-    order: String,
+pub struct TimerListQuery {
+    pub scope: UnitScope,
+    pub account: Option<String>,
+    pub(crate) limit: usize,
+    pub(crate) timer_state: Option<String>,
+    pub(crate) name_contains: Option<String>,
+    pub(crate) summary_enabled: bool,
+    pub include_persistent: bool,
+    pub overdue_only: bool,
+    pub sort: String,
+    pub(crate) order: String,
+}
+
+impl TimerListQuery {
+    /// Tests filters that need only the unit name and active state from ListUnits.
+    pub fn matches(&self, unit: &str, active_state: &str) -> bool {
+        self.timer_state
+            .as_deref()
+            .is_none_or(|expected| active_state.eq_ignore_ascii_case(expected))
+            && self
+                .name_contains
+                .as_deref()
+                .is_none_or(|needle| unit.to_ascii_lowercase().contains(needle))
+            && (!self.overdue_only || active_state.eq_ignore_ascii_case("active"))
+    }
+
+    /// Selects the page after timestamps needed for sorting or overdue filtering are available.
+    pub fn select_page(
+        &self,
+        timers: Vec<TimerStatus>,
+        now: DateTime<Utc>,
+    ) -> Pagination<TimerItem> {
+        let mut timers = timers
+            .into_iter()
+            .filter(|timer| self.matches(&timer.unit, &timer.active_state))
+            .map(|timer| build_timer_item(timer, now, self.include_persistent))
+            .collect::<Vec<_>>();
+        if self.overdue_only {
+            timers.retain(|timer| timer.overdue);
+        }
+        sort_timer_items(&mut timers, &self.sort, &self.order);
+        paginate_rows(timers, self.limit)
+    }
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -181,7 +215,7 @@ pub fn parse_timers_query_params(
 /// normalization so the runtime handler operates only on validated values.
 fn normalize_timers_query(
     arguments: Option<serde_json::Map<String, Value>>,
-) -> Result<NormalizedTimersQuery, AppError> {
+) -> Result<TimerListQuery, AppError> {
     let query_params = parse_timers_query_params(arguments)?;
     let (scope, account) = monitoring_scope(query_params.scope)?;
     let limit = normalize_timers_limit(query_params.limit)?;
@@ -194,7 +228,7 @@ fn normalize_timers_query(
     let sort = normalize_timers_sort(query_params.sort)?;
     let order = normalize_timers_order(query_params.order)?;
 
-    Ok(NormalizedTimersQuery {
+    Ok(TimerListQuery {
         scope,
         account,
         limit,
@@ -218,46 +252,29 @@ fn parse_rfc3339_utc(value: Option<&str>) -> Option<DateTime<Utc>> {
         .map(|value| value.with_timezone(&Utc))
 }
 
-/// Computes overdue classification for a timer using the project rules.
-///
-/// Rule summary:
-/// - Timer must be `active`.
-/// - Timer must have a known `next_run_utc`.
-/// - `now` must be strictly later than `next_run_utc + 5 minutes`.
-fn timer_overdue_status(
-    now: DateTime<Utc>,
-    timer: &crate::systemd_client::TimerStatus,
-) -> (bool, Option<String>) {
-    if !timer.active_state.eq_ignore_ascii_case("active") {
-        return (false, Some("not_active".to_string()));
+impl TimerItem {
+    /// Updates relative times and overdue state using a shared clock for the whole page.
+    /// Only active timers with a known next run more than five minutes past due are overdue.
+    pub(crate) fn update_schedule(&mut self, now: DateTime<Utc>) {
+        let next_run = parse_rfc3339_utc(self.next_run_utc.as_deref());
+        self.time_until_next_sec = next_run.map(|next| (next - now).num_seconds());
+        self.time_since_last_sec =
+            parse_rfc3339_utc(self.last_run_utc.as_deref()).map(|last| (now - last).num_seconds());
+
+        let reason = match next_run {
+            _ if !self.active_state.eq_ignore_ascii_case("active") => Some("not_active"),
+            None => Some("no_next_run_known"),
+            Some(next) if now > next + Duration::minutes(5) => Some("past_due_beyond_grace"),
+            Some(_) => None,
+        };
+        self.overdue = reason == Some("past_due_beyond_grace");
+        self.overdue_reason = reason.map(str::to_owned);
     }
-
-    let Some(next_run) = parse_rfc3339_utc(timer.next_run_utc.as_deref()) else {
-        return (false, Some("no_next_run_known".to_string()));
-    };
-
-    let grace_deadline = next_run + Duration::minutes(5);
-    if now > grace_deadline {
-        return (true, Some("past_due_beyond_grace".to_string()));
-    }
-
-    (false, None)
 }
 
-/// Builds the API-facing timer item with derived fields.
-fn build_timer_item(
-    timer: crate::systemd_client::TimerStatus,
-    now: DateTime<Utc>,
-    include_persistent: bool,
-) -> TimerItem {
-    let next_run = parse_rfc3339_utc(timer.next_run_utc.as_deref());
-    let last_run = parse_rfc3339_utc(timer.last_run_utc.as_deref());
-
-    let time_until_next_sec = next_run.map(|next| (next - now).num_seconds());
-    let time_since_last_sec = last_run.map(|last| (now - last).num_seconds());
-    let (overdue, overdue_reason) = timer_overdue_status(now, &timer);
-
-    TimerItem {
+/// Builds an API timer row and derives timing metadata from the supplied reference time.
+fn build_timer_item(timer: TimerStatus, now: DateTime<Utc>, include_persistent: bool) -> TimerItem {
+    let mut item = TimerItem {
         unit: timer.unit,
         scope: timer.scope,
         account: timer.account,
@@ -265,8 +282,8 @@ fn build_timer_item(
         sub_state: timer.sub_state,
         next_run_utc: timer.next_run_utc,
         last_run_utc: timer.last_run_utc,
-        time_until_next_sec,
-        time_since_last_sec,
+        time_until_next_sec: None,
+        time_since_last_sec: None,
         trigger_unit: timer.trigger_unit,
         persistent: if include_persistent {
             timer.persistent
@@ -276,9 +293,11 @@ fn build_timer_item(
         result: timer.result,
         load_state: Some(timer.load_state),
         unit_file_state: timer.unit_file_state,
-        overdue,
-        overdue_reason,
-    }
+        overdue: false,
+        overdue_reason: None,
+    };
+    item.update_schedule(now);
+    item
 }
 
 /// Sorts timer rows according to `sort` and `order` query options.
@@ -410,8 +429,8 @@ fn build_timer_summary(items: &[TimerItem]) -> TimerSummary {
 
 /// Handles `list_timers` tool execution.
 ///
-/// Parses and validates tool arguments, transforms timer metadata into API-facing
-/// rows, and returns either detailed rows or summary triage output.
+/// Validates the query and returns detailed rows or summary triage output from
+/// the provider-selected timer page.
 pub async fn handle_list_timers(
     state: &AppState,
     id: Option<Value>,
@@ -424,37 +443,10 @@ pub async fn handle_list_timers(
 
     match state
         .unit_provider
-        .list_timer_units_for_account(normalized.scope, normalized.account.as_deref())
+        .list_timer_units_for_account(&normalized)
         .await
     {
-        Ok(timers) => {
-            let now = Utc::now();
-            let mut timers = timers
-                .into_iter()
-                .filter(|timer| {
-                    normalized
-                        .timer_state
-                        .as_deref()
-                        .map(|expected| timer.active_state.eq_ignore_ascii_case(expected))
-                        .unwrap_or(true)
-                })
-                .filter(|timer| {
-                    normalized
-                        .name_contains
-                        .as_deref()
-                        .map(|needle| timer.unit.to_ascii_lowercase().contains(needle))
-                        .unwrap_or(true)
-                })
-                .map(|timer| build_timer_item(timer, now, normalized.include_persistent))
-                .collect::<Vec<_>>();
-
-            if normalized.overdue_only {
-                timers.retain(|timer| timer.overdue);
-            }
-
-            sort_timer_items(&mut timers, &normalized.sort, &normalized.order);
-
-            let page = paginate_rows(timers, normalized.limit);
+        Ok(page) => {
             let mut content = serde_json::Map::from_iter([
                 ("total_scanned".to_string(), json!(page.total)),
                 ("returned".to_string(), json!(page.returned)),

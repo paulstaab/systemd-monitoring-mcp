@@ -202,82 +202,125 @@ async fn list_rows(connection: &Connection) -> Result<Vec<RawUnit>, Error> {
         .collect())
 }
 
-/// Enriches a service row with independent optional unit and service properties.
-async fn service_status(
+/// Enriches a selected service on the same connection that supplied its object path.
+async fn enrich_service(
     connection: &Connection,
     account: &str,
-    raw: RawUnit,
-) -> Result<UnitStatus, QueryError> {
-    let path = &raw.unit_path;
-    Ok(UnitStatus {
-        unit_file_state: property(connection, path, UNIT, "UnitFileState").await?,
-        since_utc: property(connection, path, UNIT, "ActiveEnterTimestamp")
-            .await?
-            .and_then(format_systemd_timestamp_usec),
-        main_pid: property(connection, path, SERVICE, "MainPID")
-            .await?
-            .filter(|pid| *pid != 0),
-        exec_main_status: property(connection, path, SERVICE, "ExecMainStatus").await?,
-        result: property(connection, path, SERVICE, "Result").await?,
-        unit: raw.name,
-        scope: "user".to_owned(),
-        account: Some(account.to_owned()),
-        description: raw.description,
-        load_state: raw.load_state,
-        active_state: raw.active_state,
-        sub_state: raw.sub_state,
-    })
+    path: &OwnedObjectPath,
+    status: &mut UnitStatus,
+) -> Result<(), QueryError> {
+    status.account = Some(account.to_owned());
+    status.unit_file_state = property(connection, path, UNIT, "UnitFileState").await?;
+    status.since_utc = read_timestamp(connection, path, UNIT, "ActiveEnterTimestamp").await?;
+    status.main_pid = property(connection, path, SERVICE, "MainPID")
+        .await?
+        .filter(|pid| *pid != 0);
+    status.exec_main_status = property(connection, path, SERVICE, "ExecMainStatus").await?;
+    status.result = property(connection, path, SERVICE, "Result").await?;
+    Ok(())
 }
 
-/// Lists live service rows, with bounded parallel enrichment and account identity on every row.
+/// Reads a timestamp property and preserves null for unavailable or zero values.
+async fn read_timestamp(
+    connection: &Connection,
+    path: &OwnedObjectPath,
+    interface: &str,
+    name: &str,
+) -> Result<Option<String>, Error> {
+    Ok(property(connection, path, interface, name)
+        .await?
+        .and_then(format_systemd_timestamp_usec))
+}
+
+/// Lists services using only ListUnits fields for selection, then enriches the returned page.
 pub(super) async fn list_services(
     connection: &Connection,
     account: &str,
-) -> Result<Vec<UnitStatus>, QueryError> {
+    query: &ServiceListQuery,
+) -> Result<Pagination<UnitStatus>, QueryError> {
     let rows = list_rows(connection).await?;
-    stream::iter(
-        rows.into_iter()
-            .filter(|row| row.name.ends_with(".service")),
-    )
-    .map(|row| service_status(connection, account, row))
-    .buffered(MAX_IN_FLIGHT_UNITS)
-    .try_collect()
-    .await
-}
-
-/// Lists live timer rows, including the actual configured trigger when available.
-pub(super) async fn list_timers(
-    connection: &Connection,
-    account: &str,
-) -> Result<Vec<TimerStatus>, QueryError> {
-    let rows = list_rows(connection).await?;
-    stream::iter(rows.into_iter().filter(|row| row.name.ends_with(".timer")))
-        .map(|row| async move {
-            let path = &row.unit_path;
-            Ok(TimerStatus {
-                unit_file_state: property(connection, path, UNIT, "UnitFileState").await?,
-                next_run_utc: property(connection, path, TIMER, "NextElapseUSecRealtime")
-                    .await?
-                    .and_then(format_systemd_timestamp_usec),
-                last_run_utc: property(connection, path, TIMER, "LastTriggerUSec")
-                    .await?
-                    .and_then(format_systemd_timestamp_usec),
-                trigger_unit: property::<String>(connection, path, TIMER, "Unit")
-                    .await?
-                    .filter(|name| !name.is_empty()),
-                persistent: property(connection, path, TIMER, "Persistent").await?,
-                result: property(connection, path, TIMER, "Result").await?,
-                unit: row.name,
-                scope: "user".to_owned(),
-                account: Some(account.to_owned()),
-                load_state: row.load_state,
-                active_state: row.active_state,
-                sub_state: row.sub_state,
-            })
+    let paths = rows
+        .iter()
+        .filter(|row| row.name.ends_with(".service"))
+        .map(|row| (row.name.clone(), row.unit_path.clone()))
+        .collect::<HashMap<_, _>>();
+    let mut page = query.select_page(map_and_sort_service_units(rows, UnitScope::User));
+    let paths = &paths;
+    page.rows = stream::iter(page.rows)
+        .map(|mut row| async move {
+            enrich_service(connection, account, &paths[&row.unit], &mut row).await?;
+            Ok::<_, QueryError>(row)
         })
         .buffered(MAX_IN_FLIGHT_UNITS)
         .try_collect()
-        .await
+        .await?;
+    Ok(page)
+}
+
+/// Reads timestamps needed to select timer candidates, then fills output properties for the page.
+/// A missing timestamp fetched during selection stays missing for the rest of the request.
+pub(super) async fn list_timers(
+    connection: &Connection,
+    account: &str,
+    query: &TimerListQuery,
+) -> Result<Pagination<TimerItem>, QueryError> {
+    let mut rows = list_rows(connection).await?;
+    rows.retain(|row| row.name.ends_with(".timer") && query.matches(&row.name, &row.active_state));
+    let paths = rows
+        .iter()
+        .map(|row| (row.name.clone(), row.unit_path.clone()))
+        .collect::<HashMap<_, _>>();
+    let paths = &paths;
+    let select_by_next = query.overdue_only || query.sort == "next";
+    let select_by_last = query.sort == "last";
+    let mut candidates = map_and_sort_timer_units(rows, UnitScope::User);
+    if select_by_next || select_by_last {
+        candidates = stream::iter(candidates)
+            .map(|mut row| async move {
+                let path = &paths[&row.unit];
+                if select_by_next {
+                    row.next_run_utc =
+                        read_timestamp(connection, path, TIMER, "NextElapseUSecRealtime").await?;
+                }
+                if select_by_last {
+                    row.last_run_utc =
+                        read_timestamp(connection, path, TIMER, "LastTriggerUSec").await?;
+                }
+                Ok::<_, Error>(row)
+            })
+            .buffered(MAX_IN_FLIGHT_UNITS)
+            .try_collect()
+            .await?;
+    }
+    let now = Utc::now();
+    let mut page = query.select_page(candidates, now);
+    page.rows = stream::iter(page.rows)
+        .map(|mut row| async move {
+            let path = &paths[&row.unit];
+            row.account = Some(account.to_owned());
+            row.unit_file_state = property(connection, path, UNIT, "UnitFileState").await?;
+            if !select_by_next {
+                row.next_run_utc =
+                    read_timestamp(connection, path, TIMER, "NextElapseUSecRealtime").await?;
+            }
+            if !select_by_last {
+                row.last_run_utc =
+                    read_timestamp(connection, path, TIMER, "LastTriggerUSec").await?;
+            }
+            row.trigger_unit = property::<String>(connection, path, TIMER, "Unit")
+                .await?
+                .filter(|name| !name.is_empty());
+            if query.include_persistent {
+                row.persistent = property(connection, path, TIMER, "Persistent").await?;
+            }
+            row.result = property(connection, path, TIMER, "Result").await?;
+            row.update_schedule(now);
+            Ok::<_, Error>(row)
+        })
+        .buffered(MAX_IN_FLIGHT_UNITS)
+        .try_collect()
+        .await?;
+    Ok(page)
 }
 
 /// Resolves one loaded unit by name and reads its current state without listing the manager.
@@ -356,7 +399,9 @@ pub(super) async fn unit_status(
             dependency.result = property(connection, &row.unit_path, SERVICE, "Result").await?;
         }
     }
-    let status = service_status(connection, account, raw).await?;
+    let path = raw.unit_path.clone();
+    let mut status = raw.into_service_status(UnitScope::User);
+    enrich_service(connection, account, &path, &mut status).await?;
     let mut value = serde_json::to_value(status).expect("unit status serialization");
     value["failed_dependencies"] = serde_json::json!(dependencies);
     value["recent_transitions"] = serde_json::json!([]);
@@ -433,3 +478,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod listing_tests;
