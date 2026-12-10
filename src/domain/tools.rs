@@ -16,7 +16,8 @@ use crate::AppState;
 use crate::mcp::rpc::{json_rpc_invalid_params, json_rpc_method_not_found_with_data};
 
 pub use logs::build_log_query;
-pub use timers::{TimerItem, parse_timers_query_params, sort_timer_items};
+pub use services::ServiceListQuery;
+pub use timers::{TimerItem, TimerListQuery, parse_timers_query_params, sort_timer_items};
 
 #[derive(Debug, Deserialize)]
 struct ToolCallParams {
@@ -54,12 +55,12 @@ pub struct LogsQueryParams {
 
 #[macros::mcp_tool(
     name = "get_unit_status",
-    description = "Inspect one systemd service with direct dependency failures and recent transitions."
+    description = "Inspect one systemd service. scope is required and accepts system, user, or a configured hosting account name."
 )]
 #[derive(Debug, Deserialize, Serialize, macros::JsonSchema)]
 pub struct GetUnitStatusTool {
     pub unit: String,
-    pub scope: Option<String>,
+    pub scope: String,
     pub transition_limit: Option<u32>,
 }
 
@@ -84,14 +85,13 @@ pub struct GetPodStatusTool {
 #[macros::mcp_tool(
     name = "list_services",
     description = "List systemd service units and current state. \
-Optional filters should be omitted when unset. scope accepts system, user, \
-or both and defaults to system. state accepts active, inactive, failed, \
+scope is required and accepts system, user, or a configured hosting account name. state accepts active, inactive, failed, \
 activating, deactivating, or reloading. limit accepts 1-1000 and defaults \
 to 200."
 )]
 #[derive(Debug, Deserialize, Serialize, macros::JsonSchema)]
 pub struct ListServicesTool {
-    pub scope: Option<String>,
+    pub scope: String,
     pub state: Option<String>,
     pub name_contains: Option<String>,
     pub limit: Option<u32>,
@@ -130,14 +130,13 @@ pub struct ListLogsTool {
 #[macros::mcp_tool(
     name = "list_timers",
     description = "List systemd timer units and scheduling/trigger state. \
-Optional filters should be omitted when unset. scope accepts system, user, \
-or both and defaults to system. state is a non-empty active-state filter. \
+scope is required and accepts system, user, or a configured hosting account name. state is a non-empty active-state filter. \
 sort accepts next, last, name, or state and defaults to name; order accepts \
 asc or desc and defaults to asc. limit accepts 1-1000 and defaults to 200."
 )]
 #[derive(Debug, Deserialize, Serialize, macros::JsonSchema)]
 pub struct ListTimersTool {
-    pub scope: Option<String>,
+    pub scope: String,
     pub limit: Option<u32>,
     pub name_contains: Option<String>,
     pub state: Option<String>,
@@ -372,6 +371,7 @@ mod tests {
     fn sorts_next_none_last_for_asc() {
         let mut timers = vec![
             TimerItem {
+                account: None,
                 scope: "system".to_string(),
                 unit: "unknown.timer".to_string(),
                 active_state: "active".to_string(),
@@ -389,6 +389,7 @@ mod tests {
                 overdue_reason: Some("no_next_run_known".to_string()),
             },
             TimerItem {
+                account: None,
                 scope: "system".to_string(),
                 unit: "soon.timer".to_string(),
                 active_state: "active".to_string(),
@@ -417,6 +418,7 @@ mod tests {
     fn sorts_last_none_last_for_desc() {
         let mut timers = vec![
             TimerItem {
+                account: None,
                 scope: "system".to_string(),
                 unit: "unknown.timer".to_string(),
                 active_state: "active".to_string(),
@@ -434,6 +436,7 @@ mod tests {
                 overdue_reason: None,
             },
             TimerItem {
+                account: None,
                 scope: "system".to_string(),
                 unit: "recent.timer".to_string(),
                 active_state: "active".to_string(),
@@ -451,6 +454,7 @@ mod tests {
                 overdue_reason: None,
             },
             TimerItem {
+                account: None,
                 scope: "system".to_string(),
                 unit: "older.timer".to_string(),
                 active_state: "active".to_string(),

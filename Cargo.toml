@@ -1,6 +1,6 @@
 [package]
 name = "systemd-monitoring-mcp"
-version = "0.13.2"
+version = "0.14.0"
 edition = "2024"
 
 [dependencies]
@@ -25,6 +25,7 @@ zbus = { version = "6", features = ["tokio"] }
 [dev-dependencies]
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
+zbus = { version = "6", features = ["p2p"] }
 
 [profile.release]
 strip = "symbols"

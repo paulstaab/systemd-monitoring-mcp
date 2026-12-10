@@ -84,11 +84,9 @@ Case 2 — network access with a valid token, including a malicious client or ru
 - `list_services` with unsupported `state` value returns JSON-RPC error `-32602` with stable error code `invalid_state`.
 - `list_services` with `name_contains=ssh` returns only services whose unit names contain `ssh`.
 - `list_services` with both `state` and `name_contains` applies both filters.
-- `list_services` defaults to `scope=system` when `scope` is omitted.
+- `list_services` requires `scope`.
 - `list_services` with `scope=user` returns user-manager services.
-- `list_services` with `scope=both` returns combined system and user-manager services.
-- `list_services` with `scope=both` preserves both rows when system and user managers contain the same unit name and identifies each row's source scope.
-- `list_services` with unsupported `scope` value returns JSON-RPC error `-32602` with stable error code `invalid_scope`.
+- `list_services` with blank or combined `scope` returns JSON-RPC error `-32602` with stable error code `invalid_scope`.
 - `list_services` defaults to `limit=200` and enforces max `limit=1000`.
 - `list_services` with `limit=0` or `limit=1001` returns JSON-RPC error `-32602` with stable error code `invalid_limit`.
 - `list_services` default sorting is by `unit` ascending.
@@ -134,11 +132,9 @@ Case 2 — network access with a valid token, including a malicious client or ru
 - `list_timers` with `limit=0` or `limit=1001` returns JSON-RPC error `-32602` with stable error code `invalid_limit`.
 - `list_timers` with `name_contains=backup` applies case-insensitive matching on timer unit names.
 - `list_timers` with `state=ACTIVE` applies case-insensitive matching on timer state.
-- `list_timers` defaults to `scope=system` when `scope` is omitted.
+- `list_timers` requires `scope`.
 - `list_timers` with `scope=user` returns user-manager timers.
-- `list_timers` with `scope=both` returns combined system and user-manager timers.
-- `list_timers` with `scope=both` preserves both rows when system and user managers contain the same unit name and identifies each row's source scope.
-- `list_timers` with unsupported `scope` value returns JSON-RPC error `-32602` with stable error code `invalid_scope`.
+- `list_timers` with blank or combined `scope` returns JSON-RPC error `-32602` with stable error code `invalid_scope`.
 - `list_timers` with invalid parameter type (for example `summary="yes"`) returns JSON-RPC error `-32602` with stable error code `invalid_params` (or equivalent stable code).
 - `list_timers` with `sort=next` sorts by nearest next run; `sort=last` sorts by most recent last run; `sort=name` sorts by timer unit; `sort=state` sorts by active state.
 - `list_timers` with unsupported `sort` returns JSON-RPC error `-32602` with stable error code `invalid_sort`.
@@ -193,3 +189,15 @@ Case 2 — network access with a valid token, including a malicious client or ru
 - Production unit inspection reads direct `Requires` and `Wants`, reports failed/missing/unloaded dependencies, preserves relationship type, and never traverses recursively.
 - Transition lookup recognizes canonical systemd starting, started, stopping, stopped, failed, reloading, and reloaded message IDs; output is newest-first and capped by `transition_limit`.
 - Journal transition scanning is bounded even when no matching unit transition exists.
+
+## Explicit user manager selection
+
+- Query services, timers, and unit status for each of two configured accounts with the same unit names. Verify that each call uses the selected account and labels its records, including summary records.
+- Use the reserved user and system scopes. Verify that existing manager routing and result shapes are preserved.
+- For each systemd tool, verify that omitted scopes, case or whitespace variants of `both`, padded account names, numeric UIDs, and D-Bus addresses return `invalid_scope`. Verify that case and whitespace variants of the built-in system and user scopes retain their routing and that valid account names are matched exactly.
+- Compare complete errors from an unconfigured account, failed account lookup, failed socket connection, and D-Bus authorization failure. Check that the unconfigured account never reaches lookup or connection.
+- Check that the selected-account status performs live reads, leaves transition history empty, and distinguishes a missing unit on an available manager from an unavailable manager.
+
+- Query a selected account with matching and nonmatching service rows and a one-row limit. Verify that only the returned row gets property reads and that the total includes all matches.
+- For selected timers, verify that name and state filters precede property reads. For next/last sorts and overdue filtering, verify that only the required timestamps are read before pagination, missing timestamps still sort last, and output-only properties are read only for returned rows.
+- Return D-Bus `UnknownProperty` for one field and `UnknownObject` for a unit unloaded after listing. Verify that rows survive with nullable metadata and that a D-Bus `AccessDenied` reply still returns `user_scope_unavailable`.
