@@ -8,7 +8,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use futures_util::future::join_all;
 use regex::Regex;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use systemd::{daemon, journal};
 use thiserror::Error;
 use tracing::warn;
@@ -16,10 +16,13 @@ use zbus::{Connection, OwnedObjectPath, Proxy};
 
 use crate::errors::AppError;
 
+mod user_manager;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnitStatus {
     pub unit: String,
     pub scope: String,
+    pub account: Option<String>,
     pub description: String,
     pub load_state: String,
     pub active_state: String,
@@ -32,12 +35,15 @@ pub struct UnitStatus {
 }
 
 impl Serialize for UnitStatus {
-    /// Serializes compatibility service fields plus additive restart/timestamp metadata.
+    /// Serializes service fields, with the hosting account included for explicit selections.
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
-        let mut map = serializer.serialize_map(Some(13))?;
+        let mut map = serializer.serialize_map(Some(13 + usize::from(self.account.is_some())))?;
         map.serialize_entry("unit", &self.unit)?;
         map.serialize_entry("scope", &self.scope)?;
+        if let Some(account) = &self.account {
+            map.serialize_entry("account", account)?;
+        }
         map.serialize_entry("description", &self.description)?;
         map.serialize_entry("load_state", &self.load_state)?;
         map.serialize_entry("active_state", &self.active_state)?;
@@ -63,6 +69,8 @@ impl Serialize for UnitStatus {
 pub struct TimerStatus {
     pub unit: String,
     pub scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
     pub load_state: String,
     pub active_state: String,
     pub sub_state: String,
@@ -284,6 +292,46 @@ pub trait UnitProvider: Send + Sync {
     /// Implementations should prefer returning partial records with nullable fields
     /// over failing the full request when enrichment data is unavailable.
     async fn list_timer_units(&self, scope: UnitScope) -> Result<Vec<TimerStatus>, AppError>;
+    /// Lists services from the requested account when supported by the adapter.
+    ///
+    /// An omitted account uses the existing manager for the given scope.
+    async fn list_service_units_for_account(
+        &self,
+        scope: UnitScope,
+        account: Option<&str>,
+    ) -> Result<Vec<UnitStatus>, AppError> {
+        if account.is_some() {
+            return Err(user_manager::unavailable());
+        }
+        self.list_service_units(scope).await
+    }
+
+    /// Lists timers from the requested account, or the existing manager when omitted.
+    async fn list_timer_units_for_account(
+        &self,
+        scope: UnitScope,
+        account: Option<&str>,
+    ) -> Result<Vec<TimerStatus>, AppError> {
+        if account.is_some() {
+            return Err(user_manager::unavailable());
+        }
+        self.list_timer_units(scope).await
+    }
+
+    /// Inspects a service in the requested account, or preserves legacy status when omitted.
+    async fn get_unit_status_for_account(
+        &self,
+        unit: &str,
+        scope: UnitScope,
+        transition_limit: usize,
+        account: Option<&str>,
+    ) -> Result<serde_json::Value, AppError> {
+        if account.is_some() {
+            return Err(user_manager::unavailable());
+        }
+        self.get_unit_status(unit, scope, transition_limit).await
+    }
+
     /// Lists journald log entries that satisfy the provided query constraints.
     async fn list_journal_logs(&self, query: &LogQuery) -> Result<LogQueryResult, AppError>;
     /// Returns the most recent main-process start for a service when available.
@@ -303,12 +351,19 @@ pub trait UnitProvider: Send + Sync {
 }
 
 #[derive(Debug, Default)]
-pub struct DbusSystemdClient;
+pub struct DbusSystemdClient {
+    user_accounts: HashSet<String>,
+}
 
 impl DbusSystemdClient {
-    /// Creates a new D-Bus backed systemd client adapter instance.
+    /// Creates a D-Bus adapter with an empty explicit-account allowlist.
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Creates a D-Bus adapter with the server-configured allowlist of local hosting accounts.
+    pub fn with_user_accounts(user_accounts: HashSet<String>) -> Self {
+        Self { user_accounts }
     }
 
     /// Lists service units for a single concrete scope over a single D-Bus connection.
@@ -674,6 +729,55 @@ impl UnitProvider for DbusSystemdClient {
         );
         Ok(value)
     }
+    /// Lists live services on an allowlisted account bus or delegates to legacy scope routing.
+    async fn list_service_units_for_account(
+        &self,
+        scope: UnitScope,
+        account: Option<&str>,
+    ) -> Result<Vec<UnitStatus>, AppError> {
+        let Some(account) = account else {
+            return self.list_service_units(scope).await;
+        };
+        user_manager::query(&self.user_accounts, account, |connection| async move {
+            user_manager::list_services(&connection, account).await
+        })
+        .await
+    }
+
+    /// Lists live timers on an allowlisted account bus or delegates to legacy scope routing.
+    async fn list_timer_units_for_account(
+        &self,
+        scope: UnitScope,
+        account: Option<&str>,
+    ) -> Result<Vec<TimerStatus>, AppError> {
+        let Some(account) = account else {
+            return self.list_timer_units(scope).await;
+        };
+        user_manager::query(&self.user_accounts, account, |connection| async move {
+            user_manager::list_timers(&connection, account).await
+        })
+        .await
+    }
+
+    /// Inspects an allowlisted account's live service state without accessing its journal.
+    ///
+    /// With no account, preserves the existing scope-specific status and transition history.
+    async fn get_unit_status_for_account(
+        &self,
+        unit: &str,
+        scope: UnitScope,
+        transition_limit: usize,
+        account: Option<&str>,
+    ) -> Result<serde_json::Value, AppError> {
+        let Some(account) = account else {
+            return self.get_unit_status(unit, scope, transition_limit).await;
+        };
+        user_manager::query(&self.user_accounts, account, |connection| async move {
+            user_manager::unit_status(&connection, account, unit).await
+        })
+        .await
+    }
+
     /// Executes journald scanning in a blocking worker to avoid async runtime stalls.
     async fn list_journal_logs(&self, query: &LogQuery) -> Result<LogQueryResult, AppError> {
         let query = query.clone();
@@ -760,6 +864,7 @@ fn map_and_sort_service_units(raw_units: Vec<RawUnit>, scope: UnitScope) -> Vec<
         .into_iter()
         .filter(|unit| unit.name.ends_with(".service"))
         .map(|unit| UnitStatus {
+            account: None,
             unit: unit.name,
             scope: scope.as_str().to_string(),
             description: unit.description,
@@ -788,6 +893,7 @@ fn map_and_sort_timer_units(raw_units: Vec<RawUnit>, scope: UnitScope) -> Vec<Ti
         .into_iter()
         .filter(|unit| unit.name.ends_with(".timer"))
         .map(|unit| TimerStatus {
+            account: None,
             unit: unit.name,
             scope: scope.as_str().to_string(),
             load_state: unit.load_state,
@@ -1898,6 +2004,7 @@ mod tests {
         let combined = combine_scope_rows_by_key(
             Err(AppError::internal("system failed")),
             Ok(vec![UnitStatus {
+                account: None,
                 scope: "user".to_string(),
                 unit: "user-a.service".to_string(),
                 description: "".to_string(),
@@ -1922,6 +2029,7 @@ mod tests {
     #[test]
     fn combine_scope_rows_preserves_same_unit_name_across_scopes() {
         let row = |scope: &str| UnitStatus {
+            account: None,
             scope: scope.to_string(),
             unit: "shared.service".to_string(),
             description: "".to_string(),

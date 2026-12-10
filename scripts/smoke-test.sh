@@ -166,6 +166,7 @@ check_systemd_available
 
 echo "[smoke] starting server binary ${BINARY_PATH} on ${HOST}:${PORT}"
 MCP_API_TOKEN="$TOKEN" \
+  MCP_USER_ACCOUNTS="${SMOKE_USER_ACCOUNT:-}" \
   BIND_ADDR="$HOST" \
   BIND_PORT="$PORT" \
   RATE_LIMIT_REQUESTS_PER_SECOND="$RATE_LIMIT_REQUESTS_PER_SECOND" \
@@ -262,16 +263,47 @@ assert_contains "$tools_list_body" 'priority=\".*\"' "tools/list list_logs guida
 assert_contains "$tools_list_body" 'unit=\"\"' "tools/list list_logs guidance did not mention invalid empty unit"
 assert_contains "$tools_list_body" 'Use grep' "tools/list list_logs guidance did not mention grep"
 
+echo "[smoke] checking systemd manager scope selection"
+for tool in list_services list_timers get_unit_status; do
+  for scope in both smoke-unconfigured.invalid; do
+    scope_body="$(curl -sS -X POST \
+      -H "Authorization: Bearer ${TOKEN}" \
+      -H "Content-Type: application/json" \
+      -d "{\"jsonrpc\":\"2.0\",\"id\":171,\"method\":\"tools/call\",\"params\":{\"name\":\"${tool}\",\"arguments\":{\"scope\":\"${scope}\",\"unit\":\"smoke.service\"}}}" \
+      "${BASE_URL}/mcp")"
+    if [[ "$scope" == "both" ]]; then
+      assert_contains "$scope_body" '"code":"invalid_scope"' "$tool accepted combined scope"
+    else
+      assert_contains "$scope_body" '"code":"user_scope_unavailable"' "$tool did not return the stable unavailable code"
+      assert_contains "$scope_body" '"message":"Requested user scope is unavailable"' "$tool did not return the stable unavailable message"
+    fi
+  done
+done
+
+if [[ -n "${SMOKE_USER_ACCOUNT:-}" ]]; then
+  [[ "$SMOKE_USER_ACCOUNT" =~ ^[a-zA-Z0-9._-]+\$?$ ]] || fail "invalid SMOKE_USER_ACCOUNT"
+  echo "[smoke] checking the configured user manager"
+  for tool in list_services list_timers; do
+    selected_body="$(curl -sS -X POST \
+      -H "Authorization: Bearer ${TOKEN}" \
+      -H "Content-Type: application/json" \
+      -d "{\"jsonrpc\":\"2.0\",\"id\":172,\"method\":\"tools/call\",\"params\":{\"name\":\"${tool}\",\"arguments\":{\"scope\":\"${SMOKE_USER_ACCOUNT}\",\"limit\":5}}}" \
+      "${BASE_URL}/mcp")"
+    assert_contains "$selected_body" '"structuredContent"' "$tool could not query the configured user manager"
+    assert_contains "$selected_body" "\"account\":\"${SMOKE_USER_ACCOUNT}\"" "$tool did not identify the selected account"
+  done
+fi
+
 echo "[smoke] checking POST /mcp tools/call list_timers"
 list_timers_body="$(curl -sS -X POST \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer ${TOKEN}" \
-  -d '{"jsonrpc":"2.0","id":125,"method":"tools/call","params":{"name":"list_timers","arguments":{"limit":5,"include_persistent":true}}}' \
+  -d '{"jsonrpc":"2.0","id":125,"method":"tools/call","params":{"name":"list_timers","arguments":{"scope":"system","limit":5,"include_persistent":true}}}' \
   "${BASE_URL}/mcp")"
 list_timers_status="$(curl -sS -o /dev/null -w "%{http_code}" -X POST \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer ${TOKEN}" \
-  -d '{"jsonrpc":"2.0","id":125,"method":"tools/call","params":{"name":"list_timers","arguments":{"limit":5,"include_persistent":true}}}' \
+  -d '{"jsonrpc":"2.0","id":125,"method":"tools/call","params":{"name":"list_timers","arguments":{"scope":"system","limit":5,"include_persistent":true}}}' \
   "${BASE_URL}/mcp")"
 [[ "$list_timers_status" == "200" ]] || fail "tools/call list_timers returned ${list_timers_status}, expected 200"
 assert_contains "$list_timers_body" '"structuredContent"' "tools/call list_timers did not return structuredContent"
@@ -281,41 +313,27 @@ echo "[smoke] checking POST /mcp tools/call list_timers overdue_only"
 list_timers_overdue_only_body="$(curl -sS -X POST \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer ${TOKEN}" \
-  -d '{"jsonrpc":"2.0","id":126,"method":"tools/call","params":{"name":"list_timers","arguments":{"overdue_only":true}}}' \
+  -d '{"jsonrpc":"2.0","id":126,"method":"tools/call","params":{"name":"list_timers","arguments":{"scope":"system","overdue_only":true}}}' \
   "${BASE_URL}/mcp")"
 list_timers_overdue_only_status="$(curl -sS -o /dev/null -w "%{http_code}" -X POST \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer ${TOKEN}" \
-  -d '{"jsonrpc":"2.0","id":126,"method":"tools/call","params":{"name":"list_timers","arguments":{"overdue_only":true}}}' \
+  -d '{"jsonrpc":"2.0","id":126,"method":"tools/call","params":{"name":"list_timers","arguments":{"scope":"system","overdue_only":true}}}' \
   "${BASE_URL}/mcp")"
 [[ "$list_timers_overdue_only_status" == "200" ]] || fail "tools/call list_timers overdue_only returned ${list_timers_overdue_only_status}, expected 200"
 assert_contains "$list_timers_overdue_only_body" '"structuredContent"' "tools/call list_timers overdue_only did not return structuredContent"
 assert_contains "$list_timers_overdue_only_body" '"timers"' "tools/call list_timers overdue_only did not return timers payload"
 
-echo "[smoke] checking POST /mcp tools/call list_timers with scope=both"
-list_timers_scope_both_body="$(curl -sS -X POST \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer ${TOKEN}" \
-  -d '{"jsonrpc":"2.0","id":127,"method":"tools/call","params":{"name":"list_timers","arguments":{"scope":"both","limit":5}}}' \
-  "${BASE_URL}/mcp")"
-list_timers_scope_both_status="$(curl -sS -o /dev/null -w "%{http_code}" -X POST \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer ${TOKEN}" \
-  -d '{"jsonrpc":"2.0","id":127,"method":"tools/call","params":{"name":"list_timers","arguments":{"scope":"both","limit":5}}}' \
-  "${BASE_URL}/mcp")"
-[[ "$list_timers_scope_both_status" == "200" ]] || fail "tools/call list_timers scope both returned ${list_timers_scope_both_status}, expected 200"
-assert_contains "$list_timers_scope_both_body" '"structuredContent"' "tools/call list_timers scope both did not return structuredContent"
-
 echo "[smoke] checking POST /mcp tools/call list_services with state filter"
 list_services_filtered_body="$(curl -sS -X POST \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer ${TOKEN}" \
-  -d '{"jsonrpc":"2.0","id":121,"method":"tools/call","params":{"name":"list_services","arguments":{"state":"inactive"}}}' \
+  -d '{"jsonrpc":"2.0","id":121,"method":"tools/call","params":{"name":"list_services","arguments":{"scope":"system","state":"inactive"}}}' \
   "${BASE_URL}/mcp")"
 list_services_filtered_status="$(curl -sS -o /dev/null -w "%{http_code}" -X POST \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer ${TOKEN}" \
-  -d '{"jsonrpc":"2.0","id":121,"method":"tools/call","params":{"name":"list_services","arguments":{"state":"inactive"}}}' \
+  -d '{"jsonrpc":"2.0","id":121,"method":"tools/call","params":{"name":"list_services","arguments":{"scope":"system","state":"inactive"}}}' \
   "${BASE_URL}/mcp")"
 [[ "$list_services_filtered_status" == "200" ]] || fail "tools/call list_services filtered returned ${list_services_filtered_status}, expected 200"
 assert_contains "$list_services_filtered_body" '"structuredContent"' "tools/call list_services filtered did not return structuredContent"
@@ -324,40 +342,26 @@ echo "[smoke] checking POST /mcp tools/call list_services with name_contains fil
 list_services_prefix_filtered_body="$(curl -sS -X POST \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer ${TOKEN}" \
-  -d '{"jsonrpc":"2.0","id":124,"method":"tools/call","params":{"name":"list_services","arguments":{"name_contains":"ssh"}}}' \
+  -d '{"jsonrpc":"2.0","id":124,"method":"tools/call","params":{"name":"list_services","arguments":{"scope":"system","name_contains":"ssh"}}}' \
   "${BASE_URL}/mcp")"
 list_services_prefix_filtered_status="$(curl -sS -o /dev/null -w "%{http_code}" -X POST \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer ${TOKEN}" \
-  -d '{"jsonrpc":"2.0","id":124,"method":"tools/call","params":{"name":"list_services","arguments":{"name_contains":"ssh"}}}' \
+  -d '{"jsonrpc":"2.0","id":124,"method":"tools/call","params":{"name":"list_services","arguments":{"scope":"system","name_contains":"ssh"}}}' \
   "${BASE_URL}/mcp")"
 [[ "$list_services_prefix_filtered_status" == "200" ]] || fail "tools/call list_services prefix filtered returned ${list_services_prefix_filtered_status}, expected 200"
 assert_contains "$list_services_prefix_filtered_body" '"structuredContent"' "tools/call list_services prefix filtered did not return structuredContent"
-
-echo "[smoke] checking POST /mcp tools/call list_services with scope=both"
-list_services_scope_both_body="$(curl -sS -X POST \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer ${TOKEN}" \
-  -d '{"jsonrpc":"2.0","id":128,"method":"tools/call","params":{"name":"list_services","arguments":{"scope":"both","limit":5}}}' \
-  "${BASE_URL}/mcp")"
-list_services_scope_both_status="$(curl -sS -o /dev/null -w "%{http_code}" -X POST \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer ${TOKEN}" \
-  -d '{"jsonrpc":"2.0","id":128,"method":"tools/call","params":{"name":"list_services","arguments":{"scope":"both","limit":5}}}' \
-  "${BASE_URL}/mcp")"
-[[ "$list_services_scope_both_status" == "200" ]] || fail "tools/call list_services scope both returned ${list_services_scope_both_status}, expected 200"
-assert_contains "$list_services_scope_both_body" '"structuredContent"' "tools/call list_services scope both did not return structuredContent"
 
 echo "[smoke] checking POST /mcp tools/call list_services invalid state"
 list_services_invalid_state_body="$(curl -sS -X POST \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer ${TOKEN}" \
-  -d '{"jsonrpc":"2.0","id":122,"method":"tools/call","params":{"name":"list_services","arguments":{"state":"running"}}}' \
+  -d '{"jsonrpc":"2.0","id":122,"method":"tools/call","params":{"name":"list_services","arguments":{"scope":"system","state":"running"}}}' \
   "${BASE_URL}/mcp")"
 list_services_invalid_state_status="$(curl -sS -o /dev/null -w "%{http_code}" -X POST \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer ${TOKEN}" \
-  -d '{"jsonrpc":"2.0","id":122,"method":"tools/call","params":{"name":"list_services","arguments":{"state":"running"}}}' \
+  -d '{"jsonrpc":"2.0","id":122,"method":"tools/call","params":{"name":"list_services","arguments":{"scope":"system","state":"running"}}}' \
   "${BASE_URL}/mcp")"
 [[ "$list_services_invalid_state_status" == "200" ]] || fail "tools/call list_services invalid state returned ${list_services_invalid_state_status}, expected 200"
 assert_contains "$list_services_invalid_state_body" '"code":-32602' "tools/call list_services invalid state did not return invalid params error"
@@ -472,12 +476,12 @@ echo "[smoke] checking POST /mcp tools/call list_services invalid scope"
 list_services_invalid_scope_body="$(curl -sS -X POST \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer ${TOKEN}" \
-  -d '{"jsonrpc":"2.0","id":130,"method":"tools/call","params":{"name":"list_services","arguments":{"scope":"global"}}}' \
+  -d '{"jsonrpc":"2.0","id":130,"method":"tools/call","params":{"name":"list_services","arguments":{"scope":""}}}' \
   "${BASE_URL}/mcp")"
 list_services_invalid_scope_status="$(curl -sS -o /dev/null -w "%{http_code}" -X POST \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer ${TOKEN}" \
-  -d '{"jsonrpc":"2.0","id":130,"method":"tools/call","params":{"name":"list_services","arguments":{"scope":"global"}}}' \
+  -d '{"jsonrpc":"2.0","id":130,"method":"tools/call","params":{"name":"list_services","arguments":{"scope":""}}}' \
   "${BASE_URL}/mcp")"
 [[ "$list_services_invalid_scope_status" == "200" ]] || fail "tools/call list_services invalid scope returned ${list_services_invalid_scope_status}, expected 200"
 assert_contains "$list_services_invalid_scope_body" '"code":-32602' "tools/call list_services invalid scope did not return invalid params error"
@@ -487,12 +491,12 @@ echo "[smoke] checking POST /mcp tools/call list_services"
 list_services_body="$(curl -sS -X POST \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer ${TOKEN}" \
-  -d '{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"list_services","arguments":{}}}' \
+  -d '{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"list_services","arguments":{"scope":"system"}}}' \
   "${BASE_URL}/mcp")"
 list_services_status="$(curl -sS -o /dev/null -w "%{http_code}" -X POST \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer ${TOKEN}" \
-  -d '{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"list_services","arguments":{}}}' \
+  -d '{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"list_services","arguments":{"scope":"system"}}}' \
   "${BASE_URL}/mcp")"
 [[ "$list_services_status" == "200" ]] || fail "tools/call list_services returned ${list_services_status}, expected 200"
 assert_contains "$list_services_body" '"structuredContent"' "tools/call list_services did not return structuredContent"
@@ -507,7 +511,7 @@ echo "[smoke] checking POST /mcp tools/call list_services summary"
 list_services_summary_body="$(curl -sS -X POST \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer ${TOKEN}" \
-  -d '{"jsonrpc":"2.0","id":161,"method":"tools/call","params":{"name":"list_services","arguments":{"summary":true,"limit":1}}}' \
+  -d '{"jsonrpc":"2.0","id":161,"method":"tools/call","params":{"name":"list_services","arguments":{"scope":"system","summary":true,"limit":1}}}' \
   "${BASE_URL}/mcp")"
 assert_contains "$list_services_summary_body" '"summary"' "tools/call list_services summary did not include summary block"
 assert_contains "$list_services_summary_body" '"counts_by_active_state"' "tools/call list_services summary missing counts_by_active_state"
@@ -521,7 +525,7 @@ echo "[smoke] checking malformed JSON-RPC request id"
 invalid_id_body="$(curl -sS -X POST \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer ${TOKEN}" \
-  -d '{"jsonrpc":"2.0","id":{},"method":"tools/call","params":{"name":"list_services","arguments":{}}}' \
+  -d '{"jsonrpc":"2.0","id":{},"method":"tools/call","params":{"name":"list_services","arguments":{"scope":"system"}}}' \
   "${BASE_URL}/mcp")"
 assert_contains "$invalid_id_body" '"code":-32600' "malformed JSON-RPC id did not return invalid request"
 assert_contains "$invalid_id_body" '"id":null' "malformed JSON-RPC id response did not use null id"
@@ -560,7 +564,7 @@ if [[ -n "$unit_fixture" ]]; then
   unit_status_body="$(curl -sS -X POST \
     -H "Content-Type: application/json" \
     -H "Authorization: Bearer ${TOKEN}" \
-    -d "{\"jsonrpc\":\"2.0\",\"id\":170,\"method\":\"tools/call\",\"params\":{\"name\":\"get_unit_status\",\"arguments\":{\"unit\":\"${unit_fixture}\"}}}" \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":170,\"method\":\"tools/call\",\"params\":{\"name\":\"get_unit_status\",\"arguments\":{\"scope\":\"system\",\"unit\":\"${unit_fixture}\"}}}" \
     "${BASE_URL}/mcp")"
   assert_contains "$unit_status_body" '"structuredContent"' "get_unit_status did not return structuredContent"
   assert_contains "$unit_status_body" '"failed_dependencies"' "get_unit_status did not include failed_dependencies"

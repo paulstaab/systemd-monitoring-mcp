@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use crate::domain::responses::{generated_at_utc_string, paginate_rows, tool_success_response};
 use crate::domain::utils::{
-    normalize_name_contains, normalize_scope, normalize_timer_state, normalize_timers_limit,
+    monitoring_scope, normalize_name_contains, normalize_timer_state, normalize_timers_limit,
     normalize_timers_order, normalize_timers_sort,
 };
 use crate::mcp::rpc::app_error_to_json_rpc;
@@ -29,6 +29,7 @@ pub struct TimersQueryParams {
 #[derive(Debug)]
 struct NormalizedTimersQuery {
     scope: UnitScope,
+    account: Option<String>,
     limit: usize,
     timer_state: Option<String>,
     name_contains: Option<String>,
@@ -41,6 +42,8 @@ struct NormalizedTimersQuery {
 
 #[derive(Debug, Serialize, Clone)]
 pub struct TimerItem {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
     pub unit: String,
     pub scope: String,
     pub active_state: String,
@@ -60,6 +63,8 @@ pub struct TimerItem {
 
 #[derive(Debug, Serialize)]
 struct NextDueSoonTimer {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
     unit: String,
     next_run_utc: String,
     time_until_next_sec: i64,
@@ -69,6 +74,8 @@ struct NextDueSoonTimer {
 
 #[derive(Debug, Serialize)]
 struct ProblemTimer {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
     unit: String,
     active_state: String,
     sub_state: String,
@@ -176,7 +183,7 @@ fn normalize_timers_query(
     arguments: Option<serde_json::Map<String, Value>>,
 ) -> Result<NormalizedTimersQuery, AppError> {
     let query_params = parse_timers_query_params(arguments)?;
-    let scope = normalize_scope(query_params.scope)?;
+    let (scope, account) = monitoring_scope(query_params.scope)?;
     let limit = normalize_timers_limit(query_params.limit)?;
     let timer_state = normalize_timer_state(query_params.state)?;
     let name_contains =
@@ -189,6 +196,7 @@ fn normalize_timers_query(
 
     Ok(NormalizedTimersQuery {
         scope,
+        account,
         limit,
         timer_state,
         name_contains,
@@ -252,6 +260,7 @@ fn build_timer_item(
     TimerItem {
         unit: timer.unit,
         scope: timer.scope,
+        account: timer.account,
         active_state: timer.active_state,
         sub_state: timer.sub_state,
         next_run_utc: timer.next_run_utc,
@@ -351,6 +360,7 @@ fn build_timer_summary(items: &[TimerItem]) -> TimerSummary {
             }
 
             Some(NextDueSoonTimer {
+                account: timer.account.clone(),
                 unit: timer.unit.clone(),
                 next_run_utc: next_run_utc.clone(),
                 time_until_next_sec,
@@ -379,6 +389,7 @@ fn build_timer_summary(items: &[TimerItem]) -> TimerSummary {
                     .unwrap_or(false)
         })
         .map(|timer| ProblemTimer {
+            account: timer.account.clone(),
             unit: timer.unit.clone(),
             active_state: timer.active_state.clone(),
             sub_state: timer.sub_state.clone(),
@@ -411,7 +422,11 @@ pub async fn handle_list_timers(
         Err(err) => return app_error_to_json_rpc(id, err),
     };
 
-    match state.unit_provider.list_timer_units(normalized.scope).await {
+    match state
+        .unit_provider
+        .list_timer_units_for_account(normalized.scope, normalized.account.as_deref())
+        .await
+    {
         Ok(timers) => {
             let now = Utc::now();
             let mut timers = timers
@@ -440,35 +455,30 @@ pub async fn handle_list_timers(
             sort_timer_items(&mut timers, &normalized.sort, &normalized.order);
 
             let page = paginate_rows(timers, normalized.limit);
-            let generated_at_utc = generated_at_utc_string();
-
-            if normalized.summary_enabled {
-                let summary = build_timer_summary(&page.rows);
-
-                return tool_success_response(
-                    id,
-                    "Returned timer triage summary".to_string(),
-                    serde_json::Map::from_iter([
-                        ("summary".to_string(), json!(summary)),
-                        ("total_scanned".to_string(), json!(page.total)),
-                        ("returned".to_string(), json!(page.returned)),
-                        ("truncated".to_string(), json!(page.truncated)),
-                        ("generated_at_utc".to_string(), json!(generated_at_utc)),
-                    ]),
-                );
+            let mut content = serde_json::Map::from_iter([
+                ("total_scanned".to_string(), json!(page.total)),
+                ("returned".to_string(), json!(page.returned)),
+                ("truncated".to_string(), json!(page.truncated)),
+                (
+                    "generated_at_utc".to_string(),
+                    json!(generated_at_utc_string()),
+                ),
+            ]);
+            if let Some(account) = normalized.account {
+                content.insert("account".to_string(), json!(account));
             }
 
-            tool_success_response(
-                id,
-                format!("Returned {} of {} timers", page.returned, page.total),
-                serde_json::Map::from_iter([
-                    ("timers".to_string(), json!(page.rows)),
-                    ("total_scanned".to_string(), json!(page.total)),
-                    ("returned".to_string(), json!(page.returned)),
-                    ("truncated".to_string(), json!(page.truncated)),
-                    ("generated_at_utc".to_string(), json!(generated_at_utc)),
-                ]),
-            )
+            let message = if normalized.summary_enabled {
+                content.insert(
+                    "summary".to_string(),
+                    json!(build_timer_summary(&page.rows)),
+                );
+                "Returned timer triage summary".to_string()
+            } else {
+                content.insert("timers".to_string(), json!(page.rows));
+                format!("Returned {} of {} timers", page.returned, page.total)
+            };
+            tool_success_response(id, message, content)
         }
         Err(err) => app_error_to_json_rpc(id, err),
     }

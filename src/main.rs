@@ -12,20 +12,19 @@ use tracing::info;
 /// Process entrypoint: validates configuration and systemd, builds shared state,
 /// and starts the rate-limited Axum server.
 ///
-/// The configured rate and burst are injected into the one process-wide bucket
-/// and logged without exposing the bearer token.
+/// Installs the account allowlist and the process-wide rate limit.
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     logging::init_logging();
 
     let config = Config::from_env()?;
     ensure_systemd_available().await?;
 
-    let provider = Arc::new(DbusSystemdClient::new());
     let bind_socket = config.bind_socket()?;
+    let rate_limit_policy = config.rate_limit_policy();
     let state = AppState::new_with_rate_limit(
-        config.api_token.clone(),
-        provider,
-        config.rate_limit_policy(),
+        config.api_token,
+        Arc::new(DbusSystemdClient::with_user_accounts(config.user_accounts)),
+        rate_limit_policy,
     );
     let app = build_app(state);
     let listener = tokio::net::TcpListener::bind(bind_socket).await?;

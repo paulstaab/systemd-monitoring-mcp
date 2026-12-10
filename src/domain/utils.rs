@@ -140,6 +140,19 @@ pub fn normalize_scope(scope: Option<String>) -> Result<UnitScope, AppError> {
     }
 }
 
+/// Resolves reserved monitoring scopes or forwards an exact account name to the provider.
+pub fn monitoring_scope(scope: Option<String>) -> Result<(UnitScope, Option<String>), AppError> {
+    match scope.as_deref() {
+        Some("system") => Ok((UnitScope::System, None)),
+        Some("user") => Ok((UnitScope::User, None)),
+        Some(name) if name != "both" && !name.trim().is_empty() => Ok((UnitScope::User, scope)),
+        _ => Err(AppError::bad_request(
+            "invalid_scope",
+            "scope must be system, user, or a hosting account name",
+        )),
+    }
+}
+
 /// Trims and normalizes optional substring filters.
 ///
 /// Empty values are converted to `None`.
@@ -378,6 +391,7 @@ mod tests {
     fn filters_services_by_state_case_insensitive() {
         let services = vec![
             UnitStatus {
+                account: None,
                 scope: "system".to_string(),
                 unit: "a.service".to_string(),
                 description: "A".to_string(),
@@ -391,6 +405,7 @@ mod tests {
                 result: None,
             },
             UnitStatus {
+                account: None,
                 scope: "system".to_string(),
                 unit: "b.service".to_string(),
                 description: "B".to_string(),
@@ -462,6 +477,7 @@ mod tests {
     fn filters_services_by_name_contains() {
         let services = vec![
             UnitStatus {
+                account: None,
                 scope: "system".to_string(),
                 unit: "a.service".to_string(),
                 description: "A".to_string(),
@@ -475,6 +491,7 @@ mod tests {
                 result: None,
             },
             UnitStatus {
+                account: None,
                 scope: "system".to_string(),
                 unit: "b.service".to_string(),
                 description: "B".to_string(),
@@ -498,6 +515,7 @@ mod tests {
     fn sorts_failed_first_then_unit() {
         let mut services = vec![
             UnitStatus {
+                account: None,
                 scope: "system".to_string(),
                 unit: "z.service".to_string(),
                 description: "Z".to_string(),
@@ -511,6 +529,7 @@ mod tests {
                 result: None,
             },
             UnitStatus {
+                account: None,
                 scope: "system".to_string(),
                 unit: "a.service".to_string(),
                 description: "A".to_string(),

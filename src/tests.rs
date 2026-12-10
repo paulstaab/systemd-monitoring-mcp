@@ -21,11 +21,12 @@ struct MockProvider;
 
 struct DegradedProvider;
 
-struct ScopeCollisionProvider;
+struct SelectedAccountProvider;
 
 fn system_services() -> Vec<UnitStatus> {
     vec![
         UnitStatus {
+            account: None,
             scope: "system".to_string(),
             unit: "z.service".to_string(),
             description: "".to_string(),
@@ -39,6 +40,7 @@ fn system_services() -> Vec<UnitStatus> {
             result: Some("success".to_string()),
         },
         UnitStatus {
+            account: None,
             scope: "system".to_string(),
             unit: "a.service".to_string(),
             description: "A service".to_string(),
@@ -52,6 +54,7 @@ fn system_services() -> Vec<UnitStatus> {
             result: None,
         },
         UnitStatus {
+            account: None,
             scope: "system".to_string(),
             unit: "b.service".to_string(),
             description: "B service".to_string(),
@@ -69,6 +72,7 @@ fn system_services() -> Vec<UnitStatus> {
 
 fn user_services() -> Vec<UnitStatus> {
     vec![UnitStatus {
+        account: None,
         scope: "user".to_string(),
         unit: "user-agent.service".to_string(),
         description: "User agent".to_string(),
@@ -86,6 +90,7 @@ fn user_services() -> Vec<UnitStatus> {
 fn system_timers() -> Vec<TimerStatus> {
     vec![
         TimerStatus {
+            account: None,
             scope: "system".to_string(),
             unit: "backup.timer".to_string(),
             load_state: "loaded".to_string(),
@@ -99,6 +104,7 @@ fn system_timers() -> Vec<TimerStatus> {
             result: Some("success".to_string()),
         },
         TimerStatus {
+            account: None,
             scope: "system".to_string(),
             unit: "stale.timer".to_string(),
             load_state: "loaded".to_string(),
@@ -112,6 +118,7 @@ fn system_timers() -> Vec<TimerStatus> {
             result: None,
         },
         TimerStatus {
+            account: None,
             scope: "system".to_string(),
             unit: "overdue.timer".to_string(),
             load_state: "loaded".to_string(),
@@ -129,6 +136,7 @@ fn system_timers() -> Vec<TimerStatus> {
 
 fn user_timers() -> Vec<TimerStatus> {
     vec![TimerStatus {
+        account: None,
         scope: "user".to_string(),
         unit: "user-sync.timer".to_string(),
         load_state: "loaded".to_string(),
@@ -314,7 +322,7 @@ impl UnitProvider for DegradedProvider {
 }
 
 #[async_trait::async_trait]
-impl UnitProvider for ScopeCollisionProvider {
+impl UnitProvider for SelectedAccountProvider {
     async fn system_state(&self, scope: UnitScope) -> Result<String, crate::errors::AppError> {
         match scope {
             UnitScope::System | UnitScope::User => Ok("running".to_string()),
@@ -329,11 +337,12 @@ impl UnitProvider for ScopeCollisionProvider {
         scope: UnitScope,
     ) -> Result<Vec<UnitStatus>, crate::errors::AppError> {
         let row = |scope: &str| UnitStatus {
+            account: None,
             scope: scope.to_string(),
             unit: "shared.service".to_string(),
             description: format!("{scope} shared service"),
             load_state: "loaded".to_string(),
-            active_state: "active".to_string(),
+            active_state: "failed".to_string(),
             sub_state: "running".to_string(),
             unit_file_state: None,
             since_utc: None,
@@ -365,6 +374,7 @@ impl UnitProvider for ScopeCollisionProvider {
         scope: UnitScope,
     ) -> Result<Vec<TimerStatus>, crate::errors::AppError> {
         let row = |scope: &str| TimerStatus {
+            account: None,
             scope: scope.to_string(),
             unit: "shared.timer".to_string(),
             load_state: "loaded".to_string(),
@@ -383,6 +393,44 @@ impl UnitProvider for ScopeCollisionProvider {
             UnitScope::User => vec![row("user")],
             UnitScope::Both => vec![row("system"), row("user")],
         })
+    }
+
+    /// Labels a shared fixture with the exact selected account.
+    async fn list_service_units_for_account(
+        &self,
+        scope: UnitScope,
+        account: Option<&str>,
+    ) -> Result<Vec<UnitStatus>, crate::errors::AppError> {
+        let mut rows = self.list_service_units(scope).await?;
+        rows[0].account = account.map(str::to_owned);
+        Ok(rows)
+    }
+
+    /// Labels a shared timer fixture with the exact selected account.
+    async fn list_timer_units_for_account(
+        &self,
+        scope: UnitScope,
+        account: Option<&str>,
+    ) -> Result<Vec<TimerStatus>, crate::errors::AppError> {
+        let mut rows = self.list_timer_units(scope).await?;
+        rows[0].account = account.map(str::to_owned);
+        rows[0].result = Some("failed".to_owned());
+        Ok(rows)
+    }
+
+    /// Uses the legacy status fixture and labels it only on an explicit selection.
+    async fn get_unit_status_for_account(
+        &self,
+        unit: &str,
+        scope: UnitScope,
+        limit: usize,
+        account: Option<&str>,
+    ) -> Result<serde_json::Value, crate::errors::AppError> {
+        let mut status = self.get_unit_status(unit, scope, limit).await?;
+        if let Some(account) = account {
+            status["account"] = serde_json::json!(account);
+        }
+        Ok(status)
     }
 }
 
@@ -813,10 +861,26 @@ async fn mcp_tools_list_returns_required_tools() {
     assert_eq!(body_json["result"]["tools"][0]["name"], "list_services");
     assert_eq!(body_json["result"]["tools"][1]["name"], "list_timers");
     assert_eq!(body_json["result"]["tools"][2]["name"], "list_logs");
+    for tool in body_json["result"]["tools"].as_array().unwrap() {
+        if matches!(
+            tool["name"].as_str(),
+            Some("list_services" | "list_timers" | "get_unit_status")
+        ) {
+            assert!(
+                tool["inputSchema"]["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|field| field == "scope")
+            );
+        }
+    }
     let list_services_description = body_json["result"]["tools"][0]["description"]
         .as_str()
         .expect("list_services description");
-    assert!(list_services_description.contains("scope accepts system, user, or both"));
+    assert!(list_services_description.contains(
+        "scope is required and accepts system, user, or a configured hosting account name"
+    ));
     assert!(list_services_description.contains("state accepts active"));
     assert!(list_services_description.contains("limit accepts 1-1000"));
     let list_timers_description = body_json["result"]["tools"][1]["description"]
@@ -850,7 +914,7 @@ async fn mcp_tools_call_list_timers_returns_structured_content() {
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::AUTHORIZATION, "Bearer token-1234567890ab")
                     .body(Body::from(
-                        r#"{"jsonrpc":"2.0","id":318,"method":"tools/call","params":{"name":"list_timers","arguments":{"include_persistent":true}}}"#,
+                        r#"{"jsonrpc":"2.0","id":318,"method":"tools/call","params":{"name":"list_timers","arguments":{"scope":"system","include_persistent":true}}}"#,
                     ))
                     .expect("request build"),
             )
@@ -894,7 +958,7 @@ async fn mcp_tools_call_list_timers_overdue_only_filters_rows() {
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::AUTHORIZATION, "Bearer token-1234567890ab")
                     .body(Body::from(
-                        r#"{"jsonrpc":"2.0","id":319,"method":"tools/call","params":{"name":"list_timers","arguments":{"overdue_only":true}}}"#,
+                        r#"{"jsonrpc":"2.0","id":319,"method":"tools/call","params":{"name":"list_timers","arguments":{"scope":"system","overdue_only":true}}}"#,
                     ))
                     .expect("request build"),
             )
@@ -933,7 +997,7 @@ async fn mcp_tools_call_list_timers_summary_with_overdue_only_returns_expected_c
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::AUTHORIZATION, "Bearer token-1234567890ab")
                     .body(Body::from(
-                        r#"{"jsonrpc":"2.0","id":320,"method":"tools/call","params":{"name":"list_timers","arguments":{"summary":true,"overdue_only":true}}}"#,
+                        r#"{"jsonrpc":"2.0","id":320,"method":"tools/call","params":{"name":"list_timers","arguments":{"scope":"system","summary":true,"overdue_only":true}}}"#,
                     ))
                     .expect("request build"),
             )
@@ -977,7 +1041,7 @@ async fn mcp_tools_call_list_timers_summary_applies_limit() {
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::AUTHORIZATION, "Bearer token-1234567890ab")
                 .body(Body::from(
-                    r#"{"jsonrpc":"2.0","id":329,"method":"tools/call","params":{"name":"list_timers","arguments":{"summary":true,"limit":1}}}"#,
+                    r#"{"jsonrpc":"2.0","id":329,"method":"tools/call","params":{"name":"list_timers","arguments":{"scope":"system","summary":true,"limit":1}}}"#,
                 ))
                 .expect("request build"),
         )
@@ -1017,7 +1081,7 @@ async fn mcp_tools_call_list_services_returns_structured_content() {
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::AUTHORIZATION, "Bearer token-1234567890ab")
                     .body(Body::from(
-                        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_services","arguments":{}}}"#,
+                        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_services","arguments":{"scope":"system"}}}"#,
                     ))
                     .expect("request build"),
             )
@@ -1056,7 +1120,7 @@ async fn mcp_tools_call_list_services_filters_by_state() {
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::AUTHORIZATION, "Bearer token-1234567890ab")
                     .body(Body::from(
-                        r#"{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"list_services","arguments":{"state":"inactive"}}}"#,
+                        r#"{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"list_services","arguments":{"scope":"system","state":"inactive"}}}"#,
                     ))
                     .expect("request build"),
             )
@@ -1096,7 +1160,7 @@ async fn mcp_tools_call_list_services_filters_by_name_contains() {
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::AUTHORIZATION, "Bearer token-1234567890ab")
                     .body(Body::from(
-                        r#"{"jsonrpc":"2.0","id":34,"method":"tools/call","params":{"name":"list_services","arguments":{"name_contains":"b."}}}"#,
+                        r#"{"jsonrpc":"2.0","id":34,"method":"tools/call","params":{"name":"list_services","arguments":{"scope":"system","name_contains":"b."}}}"#,
                     ))
                     .expect("request build"),
             )
@@ -1136,7 +1200,7 @@ async fn mcp_tools_call_list_services_filters_by_state_and_name_contains() {
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::AUTHORIZATION, "Bearer token-1234567890ab")
                     .body(Body::from(
-                        r#"{"jsonrpc":"2.0","id":35,"method":"tools/call","params":{"name":"list_services","arguments":{"state":"failed","name_contains":"b"}}}"#,
+                        r#"{"jsonrpc":"2.0","id":35,"method":"tools/call","params":{"name":"list_services","arguments":{"scope":"system","state":"failed","name_contains":"b"}}}"#,
                     ))
                     .expect("request build"),
             )
@@ -1180,7 +1244,7 @@ async fn mcp_tools_call_list_services_rejects_invalid_state() {
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::AUTHORIZATION, "Bearer token-1234567890ab")
                     .body(Body::from(
-                        r#"{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"list_services","arguments":{"state":"running"}}}"#,
+                        r#"{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"list_services","arguments":{"scope":"system","state":"running"}}}"#,
                     ))
                     .expect("request build"),
             )
@@ -1212,7 +1276,7 @@ async fn mcp_tools_call_list_services_rejects_invalid_limit() {
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::AUTHORIZATION, "Bearer token-1234567890ab")
                     .body(Body::from(
-                        r#"{"jsonrpc":"2.0","id":36,"method":"tools/call","params":{"name":"list_services","arguments":{"limit":1001}}}"#,
+                        r#"{"jsonrpc":"2.0","id":36,"method":"tools/call","params":{"name":"list_services","arguments":{"scope":"system","limit":1001}}}"#,
                     ))
                     .expect("request build"),
             )
@@ -1270,127 +1334,6 @@ async fn mcp_tools_call_list_services_scope_user_returns_user_units() {
 }
 
 #[tokio::test]
-async fn mcp_tools_call_list_timers_scope_both_returns_combined_rows() {
-    let response = app()
-        .oneshot(
-            Request::builder()
-                .uri("/mcp")
-                .method("POST")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::AUTHORIZATION, "Bearer token-1234567890ab")
-                .body(Body::from(
-                    r#"{"jsonrpc":"2.0","id":322,"method":"tools/call","params":{"name":"list_timers","arguments":{"scope":"both"}}}"#,
-                ))
-                .expect("request build"),
-        )
-        .await
-        .expect("request execution");
-
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = response
-        .into_body()
-        .collect()
-        .await
-        .expect("collect body")
-        .to_bytes();
-    let body_json: serde_json::Value = serde_json::from_slice(&body).expect("valid json response");
-
-    assert_eq!(body_json["jsonrpc"], "2.0");
-    assert_eq!(body_json["id"], 322);
-    assert_eq!(body_json["result"]["structuredContent"]["returned"], 4);
-    assert!(
-        body_json["result"]["structuredContent"]["timers"]
-            .as_array()
-            .map(|rows| rows.iter().any(|row| row["unit"] == "user-sync.timer"))
-            .unwrap_or(false)
-    );
-}
-
-#[tokio::test]
-async fn mcp_tools_call_list_services_scope_both_preserves_same_name_rows() {
-    let response = app_with_provider(Arc::new(ScopeCollisionProvider))
-        .oneshot(
-            Request::builder()
-                .uri("/mcp")
-                .method("POST")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::AUTHORIZATION, "Bearer token-1234567890ab")
-                .body(Body::from(
-                    r#"{"jsonrpc":"2.0","id":325,"method":"tools/call","params":{"name":"list_services","arguments":{"scope":"both"}}}"#,
-                ))
-                .expect("request build"),
-        )
-        .await
-        .expect("request execution");
-
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = response
-        .into_body()
-        .collect()
-        .await
-        .expect("collect body")
-        .to_bytes();
-    let body_json: serde_json::Value = serde_json::from_slice(&body).expect("valid json response");
-    let services = body_json["result"]["structuredContent"]["services"]
-        .as_array()
-        .expect("services array");
-
-    assert_eq!(services.len(), 2);
-    assert!(
-        services
-            .iter()
-            .any(|row| row["unit"] == "shared.service" && row["scope"] == "system")
-    );
-    assert!(
-        services
-            .iter()
-            .any(|row| row["unit"] == "shared.service" && row["scope"] == "user")
-    );
-}
-
-#[tokio::test]
-async fn mcp_tools_call_list_timers_scope_both_preserves_same_name_rows() {
-    let response = app_with_provider(Arc::new(ScopeCollisionProvider))
-        .oneshot(
-            Request::builder()
-                .uri("/mcp")
-                .method("POST")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::AUTHORIZATION, "Bearer token-1234567890ab")
-                .body(Body::from(
-                    r#"{"jsonrpc":"2.0","id":326,"method":"tools/call","params":{"name":"list_timers","arguments":{"scope":"both"}}}"#,
-                ))
-                .expect("request build"),
-        )
-        .await
-        .expect("request execution");
-
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = response
-        .into_body()
-        .collect()
-        .await
-        .expect("collect body")
-        .to_bytes();
-    let body_json: serde_json::Value = serde_json::from_slice(&body).expect("valid json response");
-    let timers = body_json["result"]["structuredContent"]["timers"]
-        .as_array()
-        .expect("timers array");
-
-    assert_eq!(timers.len(), 2);
-    assert!(
-        timers
-            .iter()
-            .any(|row| row["unit"] == "shared.timer" && row["scope"] == "system")
-    );
-    assert!(
-        timers
-            .iter()
-            .any(|row| row["unit"] == "shared.timer" && row["scope"] == "user")
-    );
-}
-
-#[tokio::test]
 async fn mcp_tools_call_list_logs_scope_user_filters_source() {
     let response = app()
         .oneshot(
@@ -1423,38 +1366,6 @@ async fn mcp_tools_call_list_logs_scope_user_filters_source() {
         body_json["result"]["structuredContent"]["logs"][0]["unit"],
         "user-agent.service"
     );
-}
-
-#[tokio::test]
-async fn mcp_tools_call_list_services_rejects_invalid_scope() {
-    let response = app()
-        .oneshot(
-            Request::builder()
-                .uri("/mcp")
-                .method("POST")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::AUTHORIZATION, "Bearer token-1234567890ab")
-                .body(Body::from(
-                    r#"{"jsonrpc":"2.0","id":324,"method":"tools/call","params":{"name":"list_services","arguments":{"scope":"global"}}}"#,
-                ))
-                .expect("request build"),
-        )
-        .await
-        .expect("request execution");
-
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = response
-        .into_body()
-        .collect()
-        .await
-        .expect("collect body")
-        .to_bytes();
-    let body_json: serde_json::Value = serde_json::from_slice(&body).expect("valid json response");
-
-    assert_eq!(body_json["jsonrpc"], "2.0");
-    assert_eq!(body_json["id"], 324);
-    assert_eq!(body_json["error"]["code"], -32602);
-    assert_eq!(body_json["error"]["data"]["code"], "invalid_scope");
 }
 
 #[tokio::test]
@@ -1569,7 +1480,7 @@ async fn mcp_tools_call_list_services_summary_returns_compact_block() {
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::AUTHORIZATION, "Bearer token-1234567890ab")
                     .body(Body::from(
-                        r#"{"jsonrpc":"2.0","id":313,"method":"tools/call","params":{"name":"list_services","arguments":{"summary":true,"limit":1}}}"#,
+                        r#"{"jsonrpc":"2.0","id":313,"method":"tools/call","params":{"name":"list_services","arguments":{"scope":"system","summary":true,"limit":1}}}"#,
                     ))
                     .expect("request build"),
             )
@@ -1915,7 +1826,7 @@ async fn mcp_malformed_id_returns_invalid_request_without_provider_work() {
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::AUTHORIZATION, "Bearer token-1234567890ab")
                 .body(Body::from(
-                    r#"{"jsonrpc":"2.0","id":{},"method":"tools/call","params":{"name":"list_services","arguments":{}}}"#,
+                    r#"{"jsonrpc":"2.0","id":{},"method":"tools/call","params":{"name":"list_services","arguments":{"scope":"system"}}}"#,
                 ))
                 .expect("request build"),
         )
@@ -2357,4 +2268,127 @@ async fn fresh_application_instances_have_independent_buckets() {
             .status(),
         StatusCode::OK
     );
+}
+
+/// Calls one monitoring tool through the authenticated MCP endpoint and returns its envelope.
+async fn call_monitoring_tool(
+    app: &Router,
+    name: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/mcp")
+                .method("POST")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer token-1234567890ab")
+                .body(Body::from(
+                    serde_json::json!({
+                        "jsonrpc": "2.0", "id": 321, "method": "tools/call",
+                        "params": {"name": name, "arguments": arguments}
+                    })
+                    .to_string(),
+                ))
+                .expect("request build"),
+        )
+        .await
+        .expect("request execution");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&body).unwrap()
+}
+
+/// Requires a scope, rejects combined queries, and labels explicit user-manager results.
+#[tokio::test]
+async fn systemd_tools_resolve_explicit_scopes() {
+    use serde_json::json;
+
+    let app = app_with_provider(Arc::new(SelectedAccountProvider));
+    for (name, rows) in [
+        ("list_services", "services"),
+        ("list_timers", "timers"),
+        ("get_unit_status", "status"),
+    ] {
+        for arguments in [
+            json!({"unit": "shared.service"}),
+            json!({"unit": "shared.service", "scope": "both"}),
+        ] {
+            let response = call_monitoring_tool(&app, name, arguments).await;
+            assert_eq!(response["error"]["data"]["code"], "invalid_scope");
+        }
+        for (requested, scope, account) in [
+            ("system", "system", None),
+            ("user", "user", None),
+            ("apps", "user", Some("apps")),
+            ("media", "user", Some("media")),
+        ] {
+            let response = call_monitoring_tool(
+                &app,
+                name,
+                json!({
+                    "scope": requested, "unit": "shared.service"
+                }),
+            )
+            .await;
+            let content = &response["result"]["structuredContent"];
+            let row = if rows == "status" {
+                &content[rows]
+            } else {
+                &content[rows][0]
+            };
+            assert_eq!(row["scope"], scope);
+            assert_eq!(
+                row.get("account").and_then(serde_json::Value::as_str),
+                account
+            );
+            if rows != "status" {
+                assert_eq!(
+                    content.get("account").and_then(serde_json::Value::as_str),
+                    account
+                );
+            }
+        }
+    }
+    for (name, summary_rows) in [
+        ("list_services", "failed_units"),
+        ("list_timers", "failed_or_problem_timers"),
+    ] {
+        let response =
+            call_monitoring_tool(&app, name, json!({"scope": "apps", "summary": true})).await;
+        assert_eq!(response["result"]["structuredContent"]["account"], "apps");
+        assert_eq!(
+            response["result"]["structuredContent"]["summary"][summary_rows][0]["account"],
+            "apps"
+        );
+    }
+}
+
+/// Rejects an unconfigured account uniformly across all three tool entry points.
+#[tokio::test]
+async fn explicit_user_scope_unavailable_has_one_public_error() {
+    use serde_json::json;
+
+    let app = app_with_provider(Arc::new(crate::systemd_client::DbusSystemdClient::new()));
+    for name in ["list_services", "list_timers", "get_unit_status"] {
+        let body = call_monitoring_tool(
+            &app,
+            name,
+            json!({"scope": "apps", "unit": "shared.service"}),
+        )
+        .await;
+        assert_eq!(
+            body["error"],
+            json!({
+                "code": -32602,
+                "message": "Invalid params",
+                "data": {
+                    "code": "user_scope_unavailable",
+                    "message": "Requested user scope is unavailable",
+                    "details": {}
+                }
+            })
+        );
+    }
 }

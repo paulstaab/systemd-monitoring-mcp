@@ -14,11 +14,12 @@ MCP server for monitoring a Linux server over JSON-RPC.
 
 ### MCP tool capabilities
 
-- `list_services`: lists `*.service` units with optional `scope`, `state`, `name_contains`, `limit`, and `summary`.
-- `list_timers`: lists `*.timer` units with optional `scope`, `name_contains`, `state`, `limit`, `sort`, `order`, `overdue_only`, `include_persistent`, and `summary`.
+- `list_services`: lists `*.service` units with required `scope` and optional `state`, `name_contains`, `limit`, and `summary`.
+- `list_timers`: lists `*.timer` units with required `scope` and optional `name_contains`, `state`, `limit`, `sort`, `order`, `overdue_only`, `include_persistent`, and `summary`.
+- `get_unit_status` inspects one service with required `scope` and `unit`.
 - `list_logs`: lists journald logs with required `start_utc`/`end_utc` and optional `scope`, `priority`, `unit`, `exclude_units`, `grep`, `order`, `limit`, `allow_large_window`, and `summary`.
 
-`scope` supports `system|user|both` and defaults to `system` for all three list tools.
+For `list_services`, `list_timers`, and `get_unit_status`, use `scope: "system"` for the system manager, `scope: "user"` for the server process’s session bus, or a configured account name such as `scope: "apps"`. These tools require a scope and reject `both`. `list_logs` supports `system|user|both` and defaults to `system`.
 
 ## Configuration
 
@@ -36,8 +37,11 @@ it uses plain HTTP and a static bearer token, use TLS and network access control
 | Variable | Required | Default | Description |
 |---|---|---|---|
 | `MCP_API_TOKEN` | **yes** | — | Static API token (minimum 16 characters). |
+| `MCP_USER_ACCOUNTS` | no | empty | Comma-separated local hosting account names, for example `apps,media`. |
 | `BIND_ADDR` | no | `127.0.0.1` | Bind address. |
 | `BIND_PORT` | no | `8080` | Bind port. |
+
+For the `apps` user manager, set `MCP_USER_ACCOUNTS=apps` in the server environment and call the systemd tools with `"scope": "apps"`. See the [user-manager deployment guide](docs/user-manager-monitoring.md) for the exact D-Bus policy.
 
 ## Run
 
@@ -84,7 +88,7 @@ curl -s \
 curl -s \
 	-H "Content-Type: application/json" \
 	-H "Authorization: Bearer $MCP_API_TOKEN" \
-	-d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_services","arguments":{"state":"failed","name_contains":"sshd","limit":200}}}' \
+	-d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_services","arguments":{"scope":"system","state":"failed","name_contains":"sshd","limit":200}}}' \
 	http://127.0.0.1:8080/mcp
 ```
 
@@ -94,7 +98,7 @@ curl -s \
 curl -s \
 	-H "Content-Type: application/json" \
 	-H "Authorization: Bearer $MCP_API_TOKEN" \
-	-d '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"list_timers","arguments":{"scope":"both","sort":"next","order":"asc","limit":200}}}' \
+	-d '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"list_timers","arguments":{"scope":"system","sort":"next","order":"asc","limit":200}}}' \
 	http://127.0.0.1:8080/mcp
 ```
 
@@ -139,13 +143,13 @@ The omitted fields are intentional: `priority: ".*"` is invalid because priority
 curl -s \
 	-H "Content-Type: application/json" \
 	-H "Authorization: Bearer $MCP_API_TOKEN" \
-	-d '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"list_services","arguments":{"summary":true}}}' \
+	-d '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"list_services","arguments":{"scope":"system","summary":true}}}' \
 	http://127.0.0.1:8080/mcp
 
 curl -s \
 	-H "Content-Type: application/json" \
 	-H "Authorization: Bearer $MCP_API_TOKEN" \
-	-d '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"list_timers","arguments":{"scope":"both","summary":true}}}' \
+	-d '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"list_timers","arguments":{"scope":"system","summary":true}}}' \
 	http://127.0.0.1:8080/mcp
 
 curl -s \
@@ -161,7 +165,7 @@ curl -s \
 curl -s \
 	-H "Content-Type: application/json" \
 	-H "Authorization: Bearer $MCP_API_TOKEN" \
-	-d '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"list_services","arguments":{"scope":"global"}}}' \
+	-d '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"list_services","arguments":{"scope":"both"}}}' \
 	http://127.0.0.1:8080/mcp
 ```
 

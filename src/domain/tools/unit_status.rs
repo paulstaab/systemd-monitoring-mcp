@@ -7,11 +7,10 @@ use crate::{
     AppState,
     domain::{
         responses::tool_success_response,
-        utils::{normalize_scope, normalize_unit},
+        utils::{monitoring_scope, normalize_unit},
     },
     errors::AppError,
     mcp::rpc::{app_error_to_json_rpc, json_rpc_invalid_params},
-    systemd_client::UnitScope,
 };
 
 #[derive(Debug, Deserialize)]
@@ -40,15 +39,9 @@ pub async fn handle(
             );
         }
     };
-    let scope = match normalize_scope(params.scope) {
-        Ok(UnitScope::System) => UnitScope::System,
-        Ok(UnitScope::User) => UnitScope::User,
-        _ => {
-            return app_error_to_json_rpc(
-                id,
-                AppError::bad_request("invalid_scope", "scope must be system or user"),
-            );
-        }
+    let (scope, account) = match monitoring_scope(params.scope) {
+        Ok(selection) => selection,
+        Err(err) => return app_error_to_json_rpc(id, err),
     };
     let limit = params.transition_limit.unwrap_or(20);
     if !(1..=100).contains(&limit) {
@@ -62,7 +55,7 @@ pub async fn handle(
     }
     match state
         .unit_provider
-        .get_unit_status(&unit, scope, limit as usize)
+        .get_unit_status_for_account(&unit, scope, limit as usize, account.as_deref())
         .await
     {
         Ok(status) => tool_success_response(

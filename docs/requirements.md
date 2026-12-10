@@ -21,6 +21,7 @@ Out of scope for MVP:
 
 The server must be configurable via environment variables:
 - `MCP_API_TOKEN` (required): static bearer token used for API authentication. Must be at least 16 characters long.
+- `MCP_USER_ACCOUNTS` (optional): comma-separated local hosting account names. Unset or blank permits no explicit account selection.
 - `BIND_ADDR` (optional): bind address, default `127.0.0.1`.
 - `BIND_PORT` (optional): bind port, default `8080`.
 - `RATE_LIMIT_REQUESTS_PER_SECOND` (optional): process-wide token refill rate, default `10`; valid range `1..=1000000`.
@@ -81,17 +82,24 @@ Startup behavior:
   - `list_timers`: lists timer-unit scheduling and trigger state.
   - `list_logs`: queries journald logs.
 
+User manager selection:
+
+- `list_services`, `list_timers`, and `get_unit_status` require an explicit `scope` of `system`, `user`, or a local hosting account name. An omitted or blank scope or `scope=both` is invalid.
+- The reserved `user` scope uses the server process's session bus. The reserved `system` scope uses the system manager. Any other accepted scope selects one configured hosting account by its exact name.
+- The server must check the configured allowlist before looking up an account, resolve its UID using the local account database, and connect only to `unix:path=/run/user/<uid>/bus`. The API accepts account names only.
+- An unconfigured account, failed lookup, missing or unreachable socket, D-Bus connection or authorization failure, or selected-manager deadline expiry must return `user_scope_unavailable` with message `Requested user scope is unavailable` and empty details. Failure-specific diagnostics belong in server logs.
+- Selected user records include `account` in detailed and summary output. Listings identify the selected account even if filters leave no rows.
+- Selected managers are queried live using read-only D-Bus methods and individual property reads. Existing listing filters and result limits apply. Selected-account unit status reports live unit and dependency state and returns an empty `recent_transitions` array because journal access is outside account selection.
+
 `list_services` behavior:
 - Must return only `*.service` units.
 - Input parameters:
-  - `scope` optional unit-manager scope selector (`system`, `user`, `both`), default `system`.
+  - `scope` required unit-manager scope selector (`system`, `user`, or a hosting account name).
   - `state` optional service state filter (`active`, `inactive`, `failed`, `activating`, `deactivating`, `reloading`).
   - `name_contains` optional service unit-name substring filter.
   - `limit` optional result cap, default `200`, maximum `1000`.
   - `summary` optional boolean triage mode toggle.
 - If `scope=user`, results must be sourced from the user systemd manager.
-- If `scope=both`, results must combine system and user manager results.
-- Combined `scope=both` results must preserve distinct system and user manager rows even when unit names match.
 - If `state` is provided, only services matching that state must be returned.
 - `state` matching must be case-insensitive.
 - If `name_contains` is provided, only services whose `unit` contains that substring must be returned.
@@ -164,7 +172,7 @@ Startup behavior:
 
 `list_timers` behavior:
 - Input parameters:
-  - `scope` optional unit-manager scope selector (`system`, `user`, `both`), default `system`.
+  - `scope` required unit-manager scope selector (`system`, `user`, or a hosting account name).
   - `limit` optional cap in range `1..1000`, default `200`.
   - `name_contains` optional case-insensitive timer unit-name substring filter.
   - `state` optional timer state filter (free-form string; matching must be case-insensitive).
@@ -176,11 +184,9 @@ Startup behavior:
 - If `state` is provided, only timers matching that state must be returned.
 - If `name_contains` is provided, only timers whose `unit` contains that substring (case-insensitive) must be returned.
 - If `scope=user`, results must be sourced from the user systemd manager.
-- If `scope=both`, results must combine system and user manager results.
-- Combined `scope=both` results must preserve distinct system and user manager rows even when unit names match.
 - Invalid `limit`, `sort`, or `order` values must return JSON-RPC error `-32602` with stable machine-readable error codes.
 - Invalid parameter types for any `list_timers` input must return JSON-RPC error `-32602` with stable machine-readable error codes.
-- Timer metadata collection failures must not fail the whole response; unresolved fields must be returned as `null` where applicable.
+- Optional timer metadata must be returned as `null` where unavailable. Explicit account queries must still surface transport and authorization failures as `user_scope_unavailable`.
 - Each timer item must include at least:
   - `unit` (string)
   - `scope` (string: `system` or `user`)
@@ -316,7 +322,7 @@ Sensitive data handling:
 
 ### 7.1 Detailed Unit Status
 
-- `get_unit_status` requires a valid `*.service` `unit`, accepts `scope=system|user` (default `system`), and accepts `transition_limit=1..100` (default `20`).
+- `get_unit_status` requires a valid `*.service` `unit`, requires `scope`, and accepts `transition_limit=1..100` (default `20`).
 - The response contains the service fields plus nullable `exec_main_status`, `result`, `restart_count`, and `timestamps` fields for state change, active/inactive enter/exit, and main-process start/exit.
 - Each optional D-Bus property is best-effort independently; one unavailable property must not erase other enrichment.
 - `failed_dependencies` contains failed, missing, or unloaded direct `Requires`/`Wants` only and does not recurse.

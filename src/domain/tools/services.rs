@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use crate::AppState;
 use crate::domain::responses::{generated_at_utc_string, paginate_rows, tool_success_response};
 use crate::domain::utils::{
-    filter_services_by_name_contains, filter_services_by_state, normalize_name_contains,
-    normalize_scope, normalize_service_state, normalize_services_limit, sort_services,
+    filter_services_by_name_contains, filter_services_by_state, monitoring_scope,
+    normalize_name_contains, normalize_service_state, normalize_services_limit, sort_services,
 };
 use crate::errors::AppError;
 use crate::mcp::rpc::{app_error_to_json_rpc, json_rpc_invalid_params};
@@ -17,6 +17,7 @@ use super::ServicesQueryParams;
 #[derive(Debug)]
 struct NormalizedServicesQuery {
     scope: UnitScope,
+    account: Option<String>,
     state_filter: Option<String>,
     name_contains_filter: Option<String>,
     limit: usize,
@@ -30,6 +31,8 @@ enum NormalizeServicesError {
 
 #[derive(Debug, Serialize)]
 struct FailedUnitSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
     unit: String,
     sub_state: String,
     result: Option<String>,
@@ -58,6 +61,7 @@ fn build_service_summary(services: &[crate::systemd_client::UnitStatus]) -> Serv
         .iter()
         .filter(|service| service.active_state.eq_ignore_ascii_case("failed"))
         .map(|service| FailedUnitSummary {
+            account: service.account.clone(),
             unit: service.unit.clone(),
             sub_state: service.sub_state.clone(),
             result: service.result.clone(),
@@ -95,7 +99,8 @@ fn normalize_services_query(
         serde_json::from_value(json!(arguments.unwrap_or_default()))
             .map_err(|_| NormalizeServicesError::InvalidParams)?;
 
-    let scope = normalize_scope(query_params.scope).map_err(NormalizeServicesError::Domain)?;
+    let (scope, account) =
+        monitoring_scope(query_params.scope).map_err(NormalizeServicesError::Domain)?;
     let state_filter =
         normalize_service_state(query_params.state).map_err(NormalizeServicesError::Domain)?;
     let name_contains_filter = normalize_name_contains(query_params.name_contains);
@@ -105,6 +110,7 @@ fn normalize_services_query(
 
     Ok(NormalizedServicesQuery {
         scope,
+        account,
         state_filter,
         name_contains_filter,
         limit,
@@ -129,7 +135,7 @@ pub async fn handle_list_services(
 
     match state
         .unit_provider
-        .list_service_units(normalized.scope)
+        .list_service_units_for_account(normalized.scope, normalized.account.as_deref())
         .await
     {
         Ok(mut services) => {
@@ -143,35 +149,30 @@ pub async fn handle_list_services(
             sort_services(&mut services, failed_first);
 
             let page = paginate_rows(services, normalized.limit);
-            let generated_at_utc = generated_at_utc_string();
-
-            if normalized.summary_enabled {
-                let summary = build_service_summary(&page.rows);
-
-                return tool_success_response(
-                    id,
-                    "Returned service triage summary".to_string(),
-                    serde_json::Map::from_iter([
-                        ("summary".to_string(), json!(summary)),
-                        ("total".to_string(), json!(page.total)),
-                        ("returned".to_string(), json!(page.returned)),
-                        ("truncated".to_string(), json!(page.truncated)),
-                        ("generated_at_utc".to_string(), json!(generated_at_utc)),
-                    ]),
-                );
+            let mut content = serde_json::Map::from_iter([
+                ("total".to_string(), json!(page.total)),
+                ("returned".to_string(), json!(page.returned)),
+                ("truncated".to_string(), json!(page.truncated)),
+                (
+                    "generated_at_utc".to_string(),
+                    json!(generated_at_utc_string()),
+                ),
+            ]);
+            if let Some(account) = normalized.account {
+                content.insert("account".to_string(), json!(account));
             }
 
-            tool_success_response(
-                id,
-                format!("Returned {} of {} services", page.returned, page.total),
-                serde_json::Map::from_iter([
-                    ("services".to_string(), json!(page.rows)),
-                    ("total".to_string(), json!(page.total)),
-                    ("returned".to_string(), json!(page.returned)),
-                    ("truncated".to_string(), json!(page.truncated)),
-                    ("generated_at_utc".to_string(), json!(generated_at_utc)),
-                ]),
-            )
+            let message = if normalized.summary_enabled {
+                content.insert(
+                    "summary".to_string(),
+                    json!(build_service_summary(&page.rows)),
+                );
+                "Returned service triage summary".to_string()
+            } else {
+                content.insert("services".to_string(), json!(page.rows));
+                format!("Returned {} of {} services", page.returned, page.total)
+            };
+            tool_success_response(id, message, content)
         }
         Err(err) => app_error_to_json_rpc(id, err),
     }
