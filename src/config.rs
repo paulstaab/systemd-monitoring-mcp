@@ -2,6 +2,7 @@ use std::{collections::HashSet, env, net::SocketAddr};
 
 use thiserror::Error;
 
+use crate::domain::utils::is_hosting_account_name;
 use crate::rate_limit::{
     DEFAULT_BURST, DEFAULT_REQUESTS_PER_SECOND, MAX_BURST, MAX_REQUESTS_PER_SECOND, RateLimitPolicy,
 };
@@ -159,15 +160,7 @@ fn parse_user_accounts(raw: Option<&str>) -> Result<HashSet<String>, ConfigError
     raw.split(',')
         .map(str::trim)
         .map(|name| {
-            let bare = name.strip_suffix('$').unwrap_or(name);
-            if !matches!(name, "system" | "user" | "both")
-                && !bare.is_empty()
-                && bare
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-                && bare.bytes().any(|byte| !byte.is_ascii_digit())
-                && !matches!(bare, "." | "..")
-            {
+            if is_hosting_account_name(name) {
                 Ok(name.to_owned())
             } else {
                 Err(ConfigError::InvalidUserAccounts)
@@ -230,6 +223,8 @@ mod tests {
             "system",
             "user",
             "both",
+            " Both ",
+            "SYSTEM",
             "1000",
             "unix:path=/run/user/1000/bus",
             "apps,,media",

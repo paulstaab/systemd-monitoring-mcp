@@ -11,6 +11,7 @@ type PropertyReads = Arc<Mutex<Vec<(String, String)>>>;
 /// Runs a manager fixture and records the exact unit paths and properties read by the client.
 async fn fake_manager(
     units: &[(&str, &str, u64, u64)],
+    property_errors: &'static [(&'static str, &'static str, &'static str)],
 ) -> (Connection, PropertyReads, tokio::task::JoinHandle<()>) {
     let (client_socket, server_socket) = Channel::pair();
     let guid = Guid::generate();
@@ -65,6 +66,17 @@ async fn fake_manager(
                         .lock()
                         .unwrap()
                         .push((unit.clone(), property.to_owned()));
+                    if let Some((_, _, error)) =
+                        property_errors.iter().find(|(target, field, _)| {
+                            *target == unit && (*field == property || field.is_empty())
+                        })
+                    {
+                        server
+                            .reply_error(&header, *error, &"fixture")
+                            .await
+                            .unwrap();
+                        continue;
+                    }
                     let value = match (interface, property) {
                         (UNIT, "UnitFileState") => Variant::new("enabled"),
                         (UNIT, "ActiveEnterTimestamp") => Variant::new(1_000_000_u64),
@@ -89,12 +101,15 @@ async fn fake_manager(
 /// Verifies that matching and truncated services only trigger reads on the selected row.
 #[tokio::test]
 async fn service_enrichment_reads_only_the_selected_page() {
-    let (connection, reads, task) = fake_manager(&[
-        ("app-b.service", "active", 0, 0),
-        ("app-a.service", "ACTIVE", 0, 0),
-        ("app-c.service", "failed", 0, 0),
-        ("other.service", "active", 0, 0),
-    ])
+    let (connection, reads, task) = fake_manager(
+        &[
+            ("app-b.service", "active", 0, 0),
+            ("app-a.service", "ACTIVE", 0, 0),
+            ("app-c.service", "failed", 0, 0),
+            ("other.service", "active", 0, 0),
+        ],
+        &[],
+    )
     .await;
     let query = ServiceListQuery {
         scope: UnitScope::User,
@@ -120,13 +135,16 @@ async fn service_enrichment_reads_only_the_selected_page() {
 /// Verifies timestamp-dependent timer selection and ensures other reads are limited to the page.
 #[tokio::test]
 async fn timer_enrichment_reads_only_selection_fields_before_pagination() {
-    let (connection, reads, task) = fake_manager(&[
-        ("app-a.timer", "active", 1_000_000, 3_000_000),
-        ("app-b.timer", "active", 2_000_000, 2_000_000),
-        ("app-c.timer", "active", 0, 0),
-        ("app-d.timer", "inactive", 1_000_000, 1_000_000),
-        ("other.timer", "active", 1_000_000, 1_000_000),
-    ])
+    let (connection, reads, task) = fake_manager(
+        &[
+            ("app-a.timer", "active", 1_000_000, 3_000_000),
+            ("app-b.timer", "active", 2_000_000, 2_000_000),
+            ("app-c.timer", "active", 0, 0),
+            ("app-d.timer", "inactive", 1_000_000, 1_000_000),
+            ("other.timer", "active", 1_000_000, 1_000_000),
+        ],
+        &[],
+    )
     .await;
     let cases = [
         (
@@ -204,5 +222,71 @@ async fn timer_enrichment_reads_only_selection_fields_before_pagination() {
         );
         assert_eq!(page_reads, if sort == "last" { 6 } else { 5 });
     }
+    task.abort();
+}
+
+/// Preserves live fields and listed rows on absent properties or objects, while propagating denials.
+#[tokio::test]
+async fn listing_preserves_rows_on_standard_missing_property_replies() {
+    let (connection, _, task) = fake_manager(
+        &[
+            ("partial.service", "active", 0, 0),
+            ("unloaded.service", "inactive", 0, 0),
+            ("denied.service", "failed", 0, 0),
+        ],
+        &[
+            (
+                "partial.service",
+                "UnitFileState",
+                "org.freedesktop.DBus.Error.UnknownProperty",
+            ),
+            (
+                "unloaded.service",
+                "",
+                "org.freedesktop.DBus.Error.UnknownObject",
+            ),
+            (
+                "denied.service",
+                "",
+                "org.freedesktop.DBus.Error.AccessDenied",
+            ),
+        ],
+    )
+    .await;
+    let mut query = ServiceListQuery {
+        scope: UnitScope::User,
+        account: Some("apps".to_owned()),
+        state_filter: None,
+        name_contains_filter: Some("partial".to_owned()),
+        limit: 3,
+        summary_enabled: false,
+    };
+
+    let page = tokio::time::timeout(QUERY_TIMEOUT, async {
+        let partial = list_services(&connection, "apps", &query).await.unwrap();
+        assert_eq!(partial.rows[0].unit_file_state, None);
+        assert_eq!(partial.rows[0].main_pid, Some(100));
+
+        query.name_contains_filter = Some("unloaded".to_owned());
+        let unloaded = list_services(&connection, "apps", &query).await.unwrap();
+        assert_eq!(unloaded.rows[0].unit, "unloaded.service");
+        assert_eq!(unloaded.rows[0].active_state, "inactive");
+        assert_eq!(unloaded.rows[0].unit_file_state, None);
+        assert_eq!(unloaded.rows[0].main_pid, None);
+
+        query.name_contains_filter = Some("denied".to_owned());
+        let allowlist = HashSet::from(["apps".to_owned()]);
+        query_with(
+            &allowlist,
+            "apps",
+            |_| async { Ok(1234) },
+            |_| async { list_services(&connection, "apps", &query).await },
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    let err = crate::mcp::rpc::app_error_to_json_rpc(None, page.unwrap_err());
+    assert_eq!(err["error"]["data"]["code"], "user_scope_unavailable");
     task.abort();
 }

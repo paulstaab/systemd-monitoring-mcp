@@ -162,6 +162,14 @@ where
         &(interface, name),
     )
     .await;
+    decode_property_reply(result)
+}
+
+/// Decodes a property response while accepting both structured and raw D-Bus absence errors.
+fn decode_property_reply<T>(result: Result<OwnedVariant, Error>) -> Result<Option<T>, Error>
+where
+    T: TryFrom<OwnedVariant, Error = Error>,
+{
     match result {
         Ok(value) => T::try_from(value).map(Some),
         Err(Error::FDO(error))
@@ -173,7 +181,12 @@ where
             Ok(None)
         }
         Err(Error::MethodError(name, _, _))
-            if name.as_str() == "org.freedesktop.systemd1.NoSuchUnit" =>
+            if matches!(
+                name.as_str(),
+                "org.freedesktop.DBus.Error.UnknownProperty"
+                    | "org.freedesktop.DBus.Error.UnknownObject"
+                    | "org.freedesktop.systemd1.NoSuchUnit"
+            ) =>
         {
             Ok(None)
         }
@@ -412,6 +425,33 @@ pub(super) async fn unit_status(
 mod tests {
     use super::*;
     use crate::mcp::rpc::app_error_to_json_rpc;
+
+    /// Covers raw MethodError replies independently of zbus's FDO normalization.
+    #[test]
+    fn raw_property_errors_preserve_optional_metadata_only_for_absence() {
+        let request = zbus::Message::method_call(MANAGER_PATH, "Get")
+            .build(&())
+            .unwrap();
+        for (name, optional) in [
+            ("org.freedesktop.DBus.Error.UnknownProperty", true),
+            ("org.freedesktop.DBus.Error.UnknownObject", true),
+            ("org.freedesktop.systemd1.NoSuchUnit", true),
+            ("org.freedesktop.DBus.Error.AccessDenied", false),
+        ] {
+            let reply = zbus::Message::error(&request.header(), name)
+                .build(&"fixture")
+                .unwrap();
+            let error = Error::MethodError(name.try_into().unwrap(), None, reply);
+            let result = decode_property_reply::<String>(Err(error));
+            if optional {
+                assert_eq!(result.unwrap(), None, "{name}");
+            } else {
+                assert!(
+                    matches!(result, Err(Error::MethodError(actual, _, _)) if actual.as_str() == name)
+                );
+            }
+        }
+    }
 
     /// Compares the complete public responses for failures at each availability boundary.
     #[tokio::test]

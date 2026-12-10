@@ -84,13 +84,14 @@ Startup behavior:
 
 User manager selection:
 
-- `list_services`, `list_timers`, and `get_unit_status` require an explicit `scope` of `system`, `user`, or a local hosting account name. An omitted or blank scope or `scope=both` is invalid.
-- The reserved `user` scope uses the server process's session bus. The reserved `system` scope uses the system manager. Any other accepted scope selects one configured hosting account by its exact name.
+- `list_services`, `list_timers`, and `get_unit_status` require an explicit `scope` of `system`, `user`, or a local hosting account name. The built-in keywords ignore case and surrounding whitespace. An omitted or blank scope, any variant of `both`, or a malformed account name is invalid.
+- The reserved `user` scope uses the server process's session bus. The reserved `system` scope uses the system manager. Any other accepted scope selects one configured hosting account by its exact name, including case and with no surrounding whitespace.
 - The server must check the configured allowlist before looking up an account, resolve its UID using the local account database, and connect only to `unix:path=/run/user/<uid>/bus`. The API accepts account names only.
 - An unconfigured account, failed lookup, missing or unreachable socket, D-Bus connection or authorization failure, or selected-manager deadline expiry must return `user_scope_unavailable` with message `Requested user scope is unavailable` and empty details. Failure-specific diagnostics belong in server logs.
 - Selected user records include `account` in detailed and summary output. Listings identify the selected account even if filters leave no rows.
 - Selected managers are queried live using read-only D-Bus methods and individual property reads. Existing listing filters and result limits apply. Selected-account unit status reports live unit and dependency state and returns an empty `recent_transitions` array because journal access is outside account selection.
 - Selected-account listings must apply filters available from `ListUnits` before reading unit properties. Reads used only for the output occur after pagination. Timer sorts or filters that depend on a timestamp may read that timestamp for eligible candidates before pagination.
+- Selected-account listings must preserve rows and return null for properties reported as unknown or for unit objects unloaded after enumeration. Authorization and transport errors must still fail the query.
 
 `list_services` behavior:
 - Must return only `*.service` units.

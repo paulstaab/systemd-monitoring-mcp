@@ -194,9 +194,10 @@ Case 2 — network access with a valid token, including a malicious client or ru
 
 - Query services, timers, and unit status for each of two configured accounts with the same unit names. Verify that each call uses the selected account and labels its records, including summary records.
 - Use the reserved user and system scopes. Verify that existing manager routing and result shapes are preserved.
-- For each systemd tool, omit scope or use both scope and verify that the call is rejected.
+- For each systemd tool, verify that omitted scopes, case or whitespace variants of `both`, padded account names, numeric UIDs, and D-Bus addresses return `invalid_scope`. Verify that case and whitespace variants of the built-in system and user scopes retain their routing and that valid account names are matched exactly.
 - Compare complete errors from an unconfigured account, failed account lookup, failed socket connection, and D-Bus authorization failure. Check that the unconfigured account never reaches lookup or connection.
 - Check that the selected-account status performs live reads, leaves transition history empty, and distinguishes a missing unit on an available manager from an unavailable manager.
 
 - Query a selected account with matching and nonmatching service rows and a one-row limit. Verify that only the returned row gets property reads and that the total includes all matches.
 - For selected timers, verify that name and state filters precede property reads. For next/last sorts and overdue filtering, verify that only the required timestamps are read before pagination, missing timestamps still sort last, and output-only properties are read only for returned rows.
+- Return D-Bus `UnknownProperty` for one field and `UnknownObject` for a unit unloaded after listing. Verify that rows survive with nullable metadata and that a D-Bus `AccessDenied` reply still returns `user_scope_unavailable`.

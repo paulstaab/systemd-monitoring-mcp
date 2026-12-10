@@ -6,7 +6,7 @@ On `mts11`, set the following in the environment of the MCP service running as `
 MCP_USER_ACCOUNTS=apps
 ```
 
-For multiple managers, use a comma-separated list such as `apps,media`. Surrounding whitespace is ignored. Account names are matched exactly, with `system`, `user`, and `both` reserved. A blank or unset allowlist disables explicit account selection. After an allowlist match, the server resolves the name in the local `/etc/passwd` database and constructs `unix:path=/run/user/<uid>/bus`.
+For multiple managers, use a comma-separated list such as `apps,media`. Whitespace around entries in the allowlist is ignored. Account selectors are matched exactly. The keywords `system`, `user`, and `both` are reserved regardless of case, and the API recognizes them even with surrounding whitespace. A blank or unset allowlist disables explicit account selection. After an allowlist match, the server resolves the name in the local `/etc/passwd` database and constructs `unix:path=/run/user/<uid>/bus`.
 
 Each of `list_services`, `list_timers`, and `get_unit_status` requires `scope`. Use `"system"` for the system manager, `"user"` for the MCP process's own session bus, or a configured name such as `"apps"`. The tools reject `"both"`.
 

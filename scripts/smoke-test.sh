@@ -265,14 +265,14 @@ assert_contains "$tools_list_body" 'Use grep' "tools/list list_logs guidance did
 
 echo "[smoke] checking systemd manager scope selection"
 for tool in list_services list_timers get_unit_status; do
-  for scope in both smoke-unconfigured.invalid; do
+  for scope in both " Both " "apps " smoke-unconfigured.invalid; do
     scope_body="$(curl -sS -X POST \
       -H "Authorization: Bearer ${TOKEN}" \
       -H "Content-Type: application/json" \
       -d "{\"jsonrpc\":\"2.0\",\"id\":171,\"method\":\"tools/call\",\"params\":{\"name\":\"${tool}\",\"arguments\":{\"scope\":\"${scope}\",\"unit\":\"smoke.service\"}}}" \
       "${BASE_URL}/mcp")"
-    if [[ "$scope" == "both" ]]; then
-      assert_contains "$scope_body" '"code":"invalid_scope"' "$tool accepted combined scope"
+    if [[ "$scope" != "smoke-unconfigured.invalid" ]]; then
+      assert_contains "$scope_body" '"code":"invalid_scope"' "$tool accepted an invalid scope"
     else
       assert_contains "$scope_body" '"code":"user_scope_unavailable"' "$tool did not return the stable unavailable code"
       assert_contains "$scope_body" '"message":"Requested user scope is unavailable"' "$tool did not return the stable unavailable message"
@@ -293,6 +293,9 @@ if [[ -n "${SMOKE_USER_ACCOUNT:-}" ]]; then
     assert_contains "$selected_body" "\"account\":\"${SMOKE_USER_ACCOUNT}\"" "$tool did not identify the selected account"
     [[ "$selected_body" =~ \"returned\":[01][,\}] ]] \
       || fail "$tool did not respect the one-row limit"
+    if [[ "$selected_body" =~ \"returned\":1[,\}] ]]; then
+      assert_contains "$selected_body" '"unit_file_state":' "$tool omitted the nullable unit file state"
+    fi
   done
 fi
 

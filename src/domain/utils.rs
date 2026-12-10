@@ -140,16 +140,35 @@ pub fn normalize_scope(scope: Option<String>) -> Result<UnitScope, AppError> {
     }
 }
 
-/// Resolves reserved monitoring scopes or forwards an exact account name to the provider.
+/// Validates an exact hosting account name for both configuration and API scope selection.
+pub(crate) fn is_hosting_account_name(name: &str) -> bool {
+    let bare = name.strip_suffix('$').unwrap_or(name);
+    !["system", "user", "both"]
+        .iter()
+        .any(|keyword| name.eq_ignore_ascii_case(keyword))
+        && !bare.is_empty()
+        && !matches!(bare, "." | "..")
+        && bare
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+        && bare.bytes().any(|byte| !byte.is_ascii_digit())
+}
+
+/// Resolves built-in scopes case-insensitively and accepts only exact, valid account names.
 pub fn monitoring_scope(scope: Option<String>) -> Result<(UnitScope, Option<String>), AppError> {
-    match scope.as_deref() {
-        Some("system") => Ok((UnitScope::System, None)),
-        Some("user") => Ok((UnitScope::User, None)),
-        Some(name) if name != "both" && !name.trim().is_empty() => Ok((UnitScope::User, scope)),
-        _ => Err(AppError::bad_request(
+    let name = scope.as_deref().unwrap_or_default();
+    let keyword = name.trim();
+    if keyword.eq_ignore_ascii_case("system") {
+        Ok((UnitScope::System, None))
+    } else if keyword.eq_ignore_ascii_case("user") {
+        Ok((UnitScope::User, None))
+    } else if is_hosting_account_name(name) {
+        Ok((UnitScope::User, scope))
+    } else {
+        Err(AppError::bad_request(
             "invalid_scope",
             "scope must be system, user, or a hosting account name",
-        )),
+        ))
     }
 }
 

@@ -2301,20 +2301,25 @@ async fn call_monitoring_tool(
     serde_json::from_slice(&body).unwrap()
 }
 
-/// Requires a scope, rejects combined queries, and labels explicit user-manager results.
+/// Validates scope spellings and labels explicit user-manager results across the systemd tools.
 #[tokio::test]
 async fn systemd_tools_resolve_explicit_scopes() {
     use serde_json::json;
 
-    let app = app_with_provider(Arc::new(SelectedAccountProvider));
     for (name, rows) in [
         ("list_services", "services"),
         ("list_timers", "timers"),
         ("get_unit_status", "status"),
     ] {
+        let app = app_with_provider(Arc::new(SelectedAccountProvider));
         for arguments in [
             json!({"unit": "shared.service"}),
             json!({"unit": "shared.service", "scope": "both"}),
+            json!({"unit": "shared.service", "scope": "Both"}),
+            json!({"unit": "shared.service", "scope": " both "}),
+            json!({"unit": "shared.service", "scope": "apps "}),
+            json!({"unit": "shared.service", "scope": "1000"}),
+            json!({"unit": "shared.service", "scope": "unix:path=/run/user/1000/bus"}),
         ] {
             let response = call_monitoring_tool(&app, name, arguments).await;
             assert_eq!(response["error"]["data"]["code"], "invalid_scope");
@@ -2322,7 +2327,10 @@ async fn systemd_tools_resolve_explicit_scopes() {
         for (requested, scope, account) in [
             ("system", "system", None),
             ("user", "user", None),
+            (" SYSTEM ", "system", None),
+            (" UsEr ", "user", None),
             ("apps", "user", Some("apps")),
+            ("Apps", "user", Some("Apps")),
             ("media", "user", Some("media")),
         ] {
             let response = call_monitoring_tool(
@@ -2352,6 +2360,7 @@ async fn systemd_tools_resolve_explicit_scopes() {
             }
         }
     }
+    let app = app_with_provider(Arc::new(SelectedAccountProvider));
     for (name, summary_rows) in [
         ("list_services", "failed_units"),
         ("list_timers", "failed_or_problem_timers"),
