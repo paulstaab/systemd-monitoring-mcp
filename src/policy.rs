@@ -113,6 +113,7 @@ mod tests {
             r#"{}"#,
             r#"{"version":2}"#,
             r#"{"version":1,"system":{"manager":["manage"]}}"#,
+            r#"{"version":1,"users":{"all":{}}}"#,
             r#"{"version":1,"users":{"both":{}}}"#,
             r#"{"version":1,"system":{"units":{"*.service":["read"]}}}"#,
             r#"{"version":1,"system":{"units":{"foo.service":["enable"]}}}"#,

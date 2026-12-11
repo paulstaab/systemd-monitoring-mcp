@@ -25,7 +25,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rate_limit_policy = config.rate_limit_policy();
     let state = AppState::new_with_rate_limit(
         config.api_token,
-        Arc::new(DbusSystemdClient::with_user_accounts(config.user_accounts).with_policy(policy)),
+        Arc::new(DbusSystemdClient::new().with_policy(policy)),
         rate_limit_policy,
     );
     let app = build_app(state);

@@ -21,7 +21,6 @@ Out of scope for MVP:
 
 The server must be configurable via environment variables:
 - `MCP_API_TOKEN` (required): static bearer token used for API authentication. Must be at least 16 characters long.
-- `MCP_USER_ACCOUNTS` (optional): comma-separated local hosting account names. Unset or blank permits no explicit account selection.
 - `BIND_ADDR` (optional): bind address, default `127.0.0.1`.
 - `BIND_PORT` (optional): bind port, default `8080`.
 - `RATE_LIMIT_REQUESTS_PER_SECOND` (optional): process-wide token refill rate, default `10`; valid range `1..=1000000`.
@@ -42,7 +41,7 @@ Startup behavior:
 - `POST /` must not act as an MCP alias.
 - `GET /health` may be exposed as an operational endpoint and must not expose sensitive information.
 - `GET /systemd/system/status` may be exposed as an authenticated operational endpoint for system manager checks.
-- `GET /systemd/{account}/status` must authenticate the caller and query only accounts in `MCP_USER_ACCOUNTS` using the existing named-account session bus. The former self-user status route is removed. Named responses with an observed state identify the account. Query failures return structured `503` with `systemd_query_unavailable`. An observed non-running state returns structured `503` with `systemd_not_running`.
+- `GET /systemd/{account}/status` must authenticate the caller and query only accounts granted manager read in the policy file using the existing named-account session bus. Named probes are unavailable without a policy file. Named responses with an observed state identify the account. Query failures return structured `503` with `systemd_query_unavailable`. An observed non-running state returns structured `503` with `systemd_not_running`.
 - Systemd status endpoints must return `200 OK` with `scope` and `status` when the manager reports `running`.
 - Systemd status endpoints must return `503 Service Unavailable` with structured HTTP error shape when the manager reports any non-running state, including `degraded`.
 - Discovery metadata endpoint (`/.well-known/mcp`) may be exposed publicly and must advertise MCP endpoint path(s) only.
@@ -86,7 +85,7 @@ Startup behavior:
 
 User manager selection:
 
-- `list_services`, `list_timers`, and `get_unit_status` require an explicit `scope` of `system`, `user`, or a local hosting account name. The built-in keywords ignore case and surrounding whitespace. An omitted or blank scope, any variant of `both`, or a malformed account name is invalid.
+- `list_services`, `list_timers`, and `get_unit_status` require an explicit `scope` of `system`, `user`, or a local hosting account name. The built-in keywords ignore case and surrounding whitespace. An omitted or blank scope, any variant of `all`, or a malformed account name is invalid.
 - Without a policy file, the reserved `user` scope uses the server process's session bus. The reserved `system` scope uses the system manager. Any other accepted scope selects one configured hosting account by its exact name, including case and with no surrounding whitespace.
 - The server must check the configured allowlist before looking up an account, resolve its UID using the local account database, and connect only to `unix:path=/run/user/<uid>/bus`. The API accepts account names only.
 - An unconfigured account, failed lookup, missing or unreachable socket, D-Bus connection or authorization failure, or selected-manager deadline expiry must return `user_scope_unavailable` with message `Requested user scope is unavailable` and empty details. Failure-specific diagnostics belong in server logs.
@@ -135,7 +134,7 @@ User manager selection:
 
 `list_logs` behavior:
 - Input parameters:
-  - `scope` optional journal scope selector (`system`, `user`, `both`, or a configured account name), default `system`.
+  - `scope` optional journal scope selector (`system`, `user`, `all`, or a configured account name), default `system`.
   - `priority` optional minimum severity threshold (`0..7`) or aliases (`emerg`, `alert`, `crit`, `err`, `warning`, `notice`, `info`, `debug`).
   - `unit` optional systemd unit identifier.
   - `start_utc` required RFC3339 UTC timestamp (`Z` suffix).
@@ -149,7 +148,7 @@ User manager selection:
 - `unit` must contain only ASCII alphanumeric, `.`, `-`, `_`, `@`, and `:`.
 - `exclude_units` entries must contain only ASCII alphanumeric, `.`, `-`, `_`, `@`, and `:`.
 - If `scope=user`, journal reads must target user-unit records.
-- If `scope=both`, journal reads must include both system and user-unit records.
+- With a policy file, `scope=all` aggregates authorized system and named-account journal records.
 - `start_utc` must be strictly less than `end_utc`.
 - Time windows larger than 7 days must be rejected unless `allow_large_window=true`.
 - Output entries must contain:
@@ -365,7 +364,7 @@ Sensitive data handling:
 ## 8. Unit access policy and control
 
 - Optional `--policy-file PATH` loads a version 1 JSON object with `system` and `users` manager definitions at startup. Each manager has optional `manager` permissions and a `units` mapping of canonical unit names to permissions. Reject missing, unreadable, malformed, or invalid explicitly configured files.
-- With a policy, default to denial. Manager `read` authorizes manager health probes. Unit `read` authorizes live status and listing visibility, including dependency status and counts. Unit `logs` authorizes logs independently, and unit `manage` authorizes control independently. The policy's user keys select named managers. The legacy process-user scope is unavailable with a policy, since the policy addresses user managers by name.
-- With no policy, preserve legacy monitoring, including the configured named-account allowlist. Control requires a loaded policy and an explicit `manage` grant in all cases.
+- With a policy, default to denial. Manager `read` authorizes manager health probes. Unit `read` authorizes live status and listing visibility, including dependency status and counts. Filter dependency relationships by read grant before classifying failures. Unit `logs` authorizes logs independently, and unit `manage` authorizes control independently. The policy's user keys select named managers. The legacy process-user scope is unavailable with a policy, since the policy addresses user managers by name.
+- With no policy, only the system and process-user monitoring scopes are available. Control requires a loaded policy and an explicit `manage` grant in all cases.
 - Restrict journal records before counts, summaries, limits, and cursor continuation. Match named records by exact `_SYSTEMD_OWNER_UID` and `_SYSTEMD_USER_UNIT`. Match system records by exact `_SYSTEMD_UNIT`. Exclude user-managed records and any enclosing `user@UID.service` units. The logs resource returns the union of approved units and returns an empty list when nothing is granted. Broad `list_logs` requests are filtered to permitted units within their scope. Suppress legacy journal transition history in policy mode.
 - `manage_unit` accepts a concrete `scope`, canonical `unit` and action `start`, `stop`, or `restart`. Check the exact grant before D-Bus I/O. Verify the canonical unit identity and use the resolved unit object with fixed job mode `fail`. Return the queued job path without claiming completion. Control requires a request ID and is unavailable for notifications.

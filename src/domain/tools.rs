@@ -108,7 +108,7 @@ priority accepts journald severity thresholds 0-7 and aliases: emerg, alert, \
 crit, err, warning, notice, info, debug. Use grep for message substring or \
 regex-lite matching. start_utc is required unless since_last_start=true; \
 when since_last_start=true, omit start_utc and provide exactly one unit. \
-When a policy is configured, results are scoped to units with logs permission."
+Without a policy, scope accepts system or user. With a policy, scope accepts system, a configured account, or all, and results are scoped to units with logs permission."
 )]
 #[derive(Debug, Deserialize, Serialize, macros::JsonSchema)]
 pub struct ListLogsTool {

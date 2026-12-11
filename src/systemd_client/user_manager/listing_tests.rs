@@ -57,6 +57,28 @@ async fn fake_manager(
             let header = message.header();
             match header.member().unwrap().as_str() {
                 "ListUnits" => server.reply(&header, &records).await.unwrap(),
+                "GetUnit" => {
+                    let body = message.body();
+                    let (requested,): (&str,) = body.deserialize().unwrap();
+                    match requested {
+                        "primary.service" => {
+                            let path = OwnedObjectPath::try_from(format!("{MANAGER_PATH}/unit/0"))
+                                .unwrap();
+                            server.reply(&header, &path).await.unwrap();
+                        }
+                        "missing.service" => {
+                            server
+                                .reply_error(
+                                    &header,
+                                    "org.freedesktop.systemd1.NoSuchUnit",
+                                    &"fixture",
+                                )
+                                .await
+                                .unwrap();
+                        }
+                        other => panic!("unexpected dependency lookup for {other}"),
+                    }
+                }
                 "LoadUnit" => {
                     assert_eq!(header.interface().unwrap().as_str(), MANAGER);
                     assert_eq!(header.path().unwrap().as_str(), MANAGER_PATH);
@@ -113,6 +135,14 @@ async fn fake_manager(
                     }
                     let value = match (interface, property) {
                         (UNIT, "Id") => Variant::new(unit.as_str()),
+                        (UNIT, "LoadState") => Variant::new("loaded"),
+                        (UNIT, "ActiveState") => Variant::new("active"),
+                        (UNIT, "SubState") => Variant::new("running"),
+                        (UNIT, "Description") => Variant::new("fixture"),
+                        (UNIT, "Requires") => {
+                            Variant::new(vec!["hidden-required.service", "missing.service"])
+                        }
+                        (UNIT, "Wants") => Variant::new(vec!["hidden-wanted.service"]),
                         (UNIT, "UnitFileState") => Variant::new("enabled"),
                         (UNIT, "ActiveEnterTimestamp") => Variant::new(1_000_000_u64),
                         (SERVICE, "MainPID") => Variant::new(100_u32),
@@ -336,9 +366,8 @@ async fn listing_preserves_rows_on_standard_missing_property_replies() {
         assert_eq!(unloaded.rows[0].main_pid, None);
 
         query.name_contains_filter = Some("denied".to_owned());
-        let allowlist = HashSet::from(["apps".to_owned()]);
         query_with(
-            &allowlist,
+            true,
             "apps",
             |_| async { Ok(1234) },
             |_| async { list_services(&connection, "apps", &query, |_| true).await },
@@ -383,5 +412,29 @@ async fn control_uses_canonical_unit_object_and_fixed_job_mode() {
             .collect::<Vec<_>>(),
         ["Id", "Start", "Id", "Stop", "Id", "Restart", "Id"]
     );
+    task.abort();
+}
+
+/// Omits hidden relationships and retains genuinely missing readable dependencies.
+#[tokio::test]
+async fn status_classifies_only_readable_dependencies() {
+    let (connection, _, task) = fake_manager(&[("primary.service", "active", 0, 0)], &[]).await;
+    let status = tokio::time::timeout(
+        QUERY_TIMEOUT,
+        unit_status(
+            &connection,
+            Some("apps"),
+            "primary.service",
+            true,
+            |dependency| dependency == "missing.service",
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let failures = status["failed_dependencies"].as_array().unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["unit"], "missing.service");
+    assert_eq!(failures[0]["load_state"], "not-found");
     task.abort();
 }

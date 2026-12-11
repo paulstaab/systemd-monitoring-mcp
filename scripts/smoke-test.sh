@@ -148,11 +148,14 @@ fi
 policy_args=()
 if [[ -n "${SMOKE_JOURNAL_UNIT:-}" ]]; then
   [[ -n "${SMOKE_USER_ACCOUNT:-}" ]] || fail "SMOKE_JOURNAL_UNIT requires SMOKE_USER_ACCOUNT"
-  command -v jq >/dev/null || fail "restricted journal smoke test requires jq"
   command -v journalctl >/dev/null || fail "restricted journal smoke test requires journalctl"
+fi
+if [[ -n "${SMOKE_USER_ACCOUNT:-}" ]]; then
+  command -v jq >/dev/null || fail "named manager smoke test requires jq"
   smoke_policy="$(mktemp)"
-  jq -cn --arg account "$SMOKE_USER_ACCOUNT" --arg unit "$SMOKE_JOURNAL_UNIT" \
-    '{version:1,system:{manager:["read"]},users:{($account):{manager:["read"],units:{($unit):["read","logs"]}}}}' >"$smoke_policy"
+  jq -cn --arg account "$SMOKE_USER_ACCOUNT" --arg unit "${SMOKE_JOURNAL_UNIT:-}" \
+    '{version:1,system:{manager:["read"]},users:{($account):{manager:["read"],units:
+      (if $unit == "" then {} else {($unit):["read","logs"]} end)}}}' >"$smoke_policy"
   policy_args=(--policy-file "$smoke_policy")
 fi
 
@@ -161,7 +164,6 @@ check_systemd_available
 
 echo "[smoke] starting server binary ${BINARY_PATH} on ${HOST}:${PORT}"
 MCP_API_TOKEN="$TOKEN" \
-  MCP_USER_ACCOUNTS="${SMOKE_USER_ACCOUNT:-}" \
   BIND_ADDR="$HOST" \
   BIND_PORT="$PORT" \
   RATE_LIMIT_REQUESTS_PER_SECOND="$RATE_LIMIT_REQUESTS_PER_SECOND" \
@@ -212,6 +214,29 @@ manage_body="$(curl -fsS -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: a
   "${BASE_URL}/mcp")"
 assert_contains "$manage_body" '"code":"unit_manage_denied"' "unit control did not require a manage grant"
 
+if [[ -n "${SMOKE_USER_ACCOUNT:-}" ]]; then
+  echo "[smoke] checking the configured user manager"
+  for tool in list_services list_timers; do
+    selected_body="$(curl -sS -X POST \
+      -H "Authorization: Bearer ${TOKEN}" \
+      -H "Content-Type: application/json" \
+      -d "{\"jsonrpc\":\"2.0\",\"id\":172,\"method\":\"tools/call\",\"params\":{\"name\":\"${tool}\",\"arguments\":{\"scope\":\"${SMOKE_USER_ACCOUNT}\",\"limit\":1}}}" \
+      "${BASE_URL}/mcp")"
+    assert_contains "$selected_body" '"structuredContent"' "$tool could not query the configured user manager"
+    assert_contains "$selected_body" "\"account\":\"${SMOKE_USER_ACCOUNT}\"" "$tool did not identify the selected account"
+    [[ "$selected_body" =~ \"returned\":[01][,\}] ]] \
+      || fail "$tool did not respect the one-row limit"
+    if [[ "$selected_body" =~ \"returned\":1[,\}] ]]; then
+      assert_contains "$selected_body" '"unit_file_state":' "$tool omitted the nullable unit file state"
+    fi
+  done
+fi
+
+if [[ -n "${SMOKE_USER_ACCOUNT:-}" && -z "${SMOKE_JOURNAL_UNIT:-}" ]]; then
+  echo "[smoke] named manager checks passed"
+  exit 0
+fi
+
 if [[ -n "${SMOKE_JOURNAL_UNIT:-}" ]]; then
   account_uid="$(id -u "$SMOKE_USER_ACCOUNT")"
   journal_sample="$(journalctl --no-pager -n 1000 --since '6 days ago' -o json \
@@ -224,15 +249,15 @@ if [[ -n "${SMOKE_JOURNAL_UNIT:-}" ]]; then
   sample_seconds="$(jq -er '.__REALTIME_TIMESTAMP | tonumber / 1000000 | floor' <<<"$journal_sample")"
   start="$(date -u -d "@$sample_seconds" +%FT%TZ)"
   end="$(date -u -d "@$((sample_seconds + 1))" +%FT%TZ)"
-  for scope in "$SMOKE_USER_ACCOUNT" system user both; do
+  for scope in "$SMOKE_USER_ACCOUNT" system user all; do
     payload="$(jq -cn --arg scope "$scope" --arg unit "$SMOKE_JOURNAL_UNIT" --arg start "$start" --arg end "$end" \
-      '{jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"list_logs",arguments:{scope:$scope,unit:$unit,start_utc:$start,end_utc:$end,limit:1000}}}')"
+      '{jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"list_logs",arguments:{scope:$scope,unit:$unit,start_utc:$start,end_utc:$end,limit:1000}}} | if $scope == "system" or $scope == "user" then . else del(.params.arguments.unit) end')"
     body="$(curl -fsS -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' -d "$payload" "${BASE_URL}/mcp")"
     if [[ "$scope" == "$SMOKE_USER_ACCOUNT" ]]; then
       jq -e --arg unit "$SMOKE_JOURNAL_UNIT" --arg cursor "$sample_cursor" \
         '.result.structuredContent.logs | all(.unit == $unit) and any(.cursor == $cursor)' \
         <<<"$body" >/dev/null || fail "restricted log query did not return the verified Podman entry"
-    elif [[ "$scope" == both ]]; then
+    elif [[ "$scope" == all ]]; then
       jq -e --arg cursor "$sample_cursor" '.result.structuredContent.logs | any(.cursor == $cursor)' <<<"$body" >/dev/null
     else
       assert_contains "$body" '"code":"unit_access_denied"' "$scope bypassed restricted journal access"
@@ -301,7 +326,7 @@ assert_contains "$tools_list_body" 'Use grep' "tools/list list_logs guidance did
 
 echo "[smoke] checking systemd manager scope selection"
 for tool in list_services list_timers get_unit_status; do
-  for scope in both " Both " "apps " smoke-unconfigured.invalid; do
+  for scope in all " All " both  "apps " smoke-unconfigured.invalid; do
     scope_body="$(curl -sS -X POST \
       -H "Authorization: Bearer ${TOKEN}" \
       -H "Content-Type: application/json" \
@@ -315,24 +340,6 @@ for tool in list_services list_timers get_unit_status; do
     fi
   done
 done
-
-if [[ -n "${SMOKE_USER_ACCOUNT:-}" ]]; then
-  echo "[smoke] checking the configured user manager"
-  for tool in list_services list_timers; do
-    selected_body="$(curl -sS -X POST \
-      -H "Authorization: Bearer ${TOKEN}" \
-      -H "Content-Type: application/json" \
-      -d "{\"jsonrpc\":\"2.0\",\"id\":172,\"method\":\"tools/call\",\"params\":{\"name\":\"${tool}\",\"arguments\":{\"scope\":\"${SMOKE_USER_ACCOUNT}\",\"limit\":1}}}" \
-      "${BASE_URL}/mcp")"
-    assert_contains "$selected_body" '"structuredContent"' "$tool could not query the configured user manager"
-    assert_contains "$selected_body" "\"account\":\"${SMOKE_USER_ACCOUNT}\"" "$tool did not identify the selected account"
-    [[ "$selected_body" =~ \"returned\":[01][,\}] ]] \
-      || fail "$tool did not respect the one-row limit"
-    if [[ "$selected_body" =~ \"returned\":1[,\}] ]]; then
-      assert_contains "$selected_body" '"unit_file_state":' "$tool omitted the nullable unit file state"
-    fi
-  done
-fi
 
 echo "[smoke] checking POST /mcp tools/call list_timers"
 list_timers_body="$(curl -sS -X POST \
@@ -498,19 +505,13 @@ assert_contains "$list_logs_body" '"structuredContent"' "tools/call list_logs di
 assert_contains "$list_logs_body" '"total_scanned"' "tools/call list_logs did not include total_scanned metadata"
 assert_contains "$list_logs_body" '"window"' "tools/call list_logs did not include window metadata"
 
-echo "[smoke] checking POST /mcp tools/call list_logs with scope=both"
-list_logs_scope_both_body="$(curl -sS -X POST \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer ${TOKEN}" \
-  -d '{"jsonrpc":"2.0","id":129,"method":"tools/call","params":{"name":"list_logs","arguments":{"scope":"both","order":"desc","start_utc":"1970-01-01T00:00:00Z","end_utc":"1970-01-01T01:00:00Z","limit":10}}}' \
-  "${BASE_URL}/mcp")"
-list_logs_scope_both_status="$(curl -sS -o /dev/null -w "%{http_code}" -X POST \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer ${TOKEN}" \
-  -d '{"jsonrpc":"2.0","id":129,"method":"tools/call","params":{"name":"list_logs","arguments":{"scope":"both","order":"desc","start_utc":"1970-01-01T00:00:00Z","end_utc":"1970-01-01T01:00:00Z","limit":10}}}' \
-  "${BASE_URL}/mcp")"
-[[ "$list_logs_scope_both_status" == "200" ]] || fail "tools/call list_logs scope both returned ${list_logs_scope_both_status}, expected 200"
-assert_contains "$list_logs_scope_both_body" '"structuredContent"' "tools/call list_logs scope both did not return structuredContent"
+echo "[smoke] checking denied log scopes without a policy"
+for log_scope in all both smoke-unconfigured.invalid; do
+  denied_logs="$(curl -fsS -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":129,\"method\":\"tools/call\",\"params\":{\"name\":\"list_logs\",\"arguments\":{\"scope\":\"${log_scope}\",\"start_utc\":\"1970-01-01T00:00:00Z\",\"end_utc\":\"1970-01-01T01:00:00Z\"}}}" \
+    "${BASE_URL}/mcp")"
+  assert_contains "$denied_logs" '"code":"invalid_scope"' "list_logs accepted $log_scope without a policy"
+done
 
 echo "[smoke] checking POST /mcp tools/call list_services invalid scope"
 list_services_invalid_scope_body="$(curl -sS -X POST \

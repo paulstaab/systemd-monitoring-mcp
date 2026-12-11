@@ -200,7 +200,7 @@ impl UnitProvider for MockProvider {
     async fn system_state(&self, scope: UnitScope) -> Result<String, crate::errors::AppError> {
         match scope {
             UnitScope::System | UnitScope::User => Ok("running".to_string()),
-            UnitScope::Both => Err(crate::errors::AppError::internal(
+            UnitScope::All => Err(crate::errors::AppError::internal(
                 "system_state requires a concrete scope",
             )),
         }
@@ -213,7 +213,7 @@ impl UnitProvider for MockProvider {
         Ok(match scope {
             UnitScope::System => system_services(),
             UnitScope::User => user_services(),
-            UnitScope::Both => {
+            UnitScope::All => {
                 let mut rows = system_services();
                 rows.extend(user_services());
                 rows
@@ -228,7 +228,7 @@ impl UnitProvider for MockProvider {
         let mut entries = match query.scope {
             UnitScope::System => system_logs(),
             UnitScope::User => user_logs(),
-            UnitScope::Both => {
+            UnitScope::All => {
                 let mut rows = system_logs();
                 rows.extend(user_logs());
                 rows
@@ -275,7 +275,7 @@ impl UnitProvider for MockProvider {
         Ok(match scope {
             UnitScope::System => system_timers(),
             UnitScope::User => user_timers(),
-            UnitScope::Both => {
+            UnitScope::All => {
                 let mut rows = system_timers();
                 rows.extend(user_timers());
                 rows
@@ -289,7 +289,7 @@ impl UnitProvider for DegradedProvider {
     async fn system_state(&self, scope: UnitScope) -> Result<String, crate::errors::AppError> {
         match scope {
             UnitScope::System | UnitScope::User => Ok("degraded".to_string()),
-            UnitScope::Both => Err(crate::errors::AppError::internal(
+            UnitScope::All => Err(crate::errors::AppError::internal(
                 "system_state requires a concrete scope",
             )),
         }
@@ -335,7 +335,7 @@ impl UnitProvider for SelectedAccountProvider {
     async fn system_state(&self, scope: UnitScope) -> Result<String, crate::errors::AppError> {
         match scope {
             UnitScope::System | UnitScope::User => Ok("running".to_string()),
-            UnitScope::Both => Err(crate::errors::AppError::internal(
+            UnitScope::All => Err(crate::errors::AppError::internal(
                 "system_state requires a concrete scope",
             )),
         }
@@ -363,7 +363,7 @@ impl UnitProvider for SelectedAccountProvider {
         Ok(match scope {
             UnitScope::System => vec![row("system")],
             UnitScope::User => vec![row("user")],
-            UnitScope::Both => vec![row("system"), row("user")],
+            UnitScope::All => vec![row("system"), row("user")],
         })
     }
 
@@ -400,7 +400,7 @@ impl UnitProvider for SelectedAccountProvider {
         Ok(match scope {
             UnitScope::System => vec![row("system")],
             UnitScope::User => vec![row("user")],
-            UnitScope::Both => vec![row("system"), row("user")],
+            UnitScope::All => vec![row("system"), row("user")],
         })
     }
 
@@ -2358,8 +2358,8 @@ async fn systemd_tools_resolve_explicit_scopes() {
         for arguments in [
             json!({"unit": "shared.service"}),
             json!({"unit": "shared.service", "scope": "both"}),
-            json!({"unit": "shared.service", "scope": "Both"}),
-            json!({"unit": "shared.service", "scope": " both "}),
+            json!({"unit": "shared.service", "scope": "All"}),
+            json!({"unit": "shared.service",  "scope": " all "}),
             json!({"unit": "shared.service", "scope": "apps "}),
             json!({"unit": "shared.service", "scope": "1000"}),
             json!({"unit": "shared.service", "scope": "unix:path=/run/user/1000/bus"}),
@@ -2459,7 +2459,7 @@ async fn restricted_journal_rejects_unapproved_queries_before_provider_io() {
     for (scope, unit) in [
         ("system", Some("approved.service")),
         ("user", Some("approved.service")),
-        ("both", Some("unapproved.service")),
+        ("all", Some("unapproved.service")),
         ("apps", Some("readonly.service")),
         ("apps", Some("Approved.service")),
         ("apps", Some("dependency.service")),
@@ -2584,4 +2584,36 @@ async fn control_requires_an_explicit_manage_permission() {
     )
     .await;
     assert_eq!(reply["error"]["data"]["code"], "unit_access_denied");
+}
+
+/// Aggregate and named log scopes require a policy, and the old spelling is rejected.
+#[tokio::test]
+async fn log_scope_all_requires_policy_and_replaces_both() {
+    use crate::{policy::Policy, systemd_client::DbusSystemdClient};
+    use serde_json::json;
+    let legacy = app_with_provider(Arc::new(DbusSystemdClient::new()));
+    let policy = Policy::parse(br#"{"version":1,"users":{"apps":{}}}"#).unwrap();
+    let configured =
+        app_with_provider(Arc::new(DbusSystemdClient::new().with_policy(Some(policy))));
+    for (app, scope, permitted) in [
+        (&legacy, "all", false),
+        (&legacy, "apps", false),
+        (&configured, "both", false),
+        (&configured, " AlL ", true),
+        (&configured, "apps", true),
+    ] {
+        let reply = call_monitoring_tool(
+            app,
+            "list_logs",
+            json!({
+                "scope":scope, "start_utc":"2026-02-27T00:00:00Z", "end_utc":"2026-02-27T01:00:00Z"
+            }),
+        )
+        .await;
+        if permitted {
+            assert_eq!(reply["result"]["structuredContent"]["logs"], json!([]));
+        } else {
+            assert_eq!(reply["error"]["data"]["code"], "invalid_scope");
+        }
+    }
 }

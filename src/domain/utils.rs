@@ -120,7 +120,7 @@ pub fn normalize_unit(unit: Option<String>) -> Result<Option<String>, AppError> 
 
 /// Normalizes unit-query scope across list tools.
 ///
-/// Accepted values are `system`, `user`, and `both` (case-insensitive).
+/// Accepted values are `system`, `user`, and `all` (case-insensitive).
 /// Missing values default to `system`.
 pub fn normalize_scope(scope: Option<String>) -> Result<UnitScope, AppError> {
     match scope
@@ -132,10 +132,10 @@ pub fn normalize_scope(scope: Option<String>) -> Result<UnitScope, AppError> {
     {
         None | Some("system") => Ok(UnitScope::System),
         Some("user") => Ok(UnitScope::User),
-        Some("both") => Ok(UnitScope::Both),
+        Some("all") => Ok(UnitScope::All),
         _ => Err(AppError::bad_request(
             "invalid_scope",
-            "scope must be one of: system, user, both",
+            "scope must be one of: system, user, all",
         )),
     }
 }
@@ -143,7 +143,7 @@ pub fn normalize_scope(scope: Option<String>) -> Result<UnitScope, AppError> {
 /// Validates an exact hosting account name for both configuration and API scope selection.
 pub(crate) fn is_hosting_account_name(name: &str) -> bool {
     let bare = name.strip_suffix('$').unwrap_or(name);
-    !["system", "user", "both"]
+    !["system", "user", "all", "both"]
         .iter()
         .any(|keyword| name.eq_ignore_ascii_case(keyword))
         && !bare.is_empty()
@@ -388,8 +388,8 @@ mod tests {
             UnitScope::User
         );
         assert_eq!(
-            normalize_scope(Some("both".to_string())).expect("both scope"),
-            UnitScope::Both
+            normalize_scope(Some(" AlL ".to_string())).expect("aggregate scope"),
+            UnitScope::All
         );
     }
 

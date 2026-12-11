@@ -1,14 +1,8 @@
 # Monitor local user managers
 
-On `mts11`, for operation without a policy file, set the following in the environment of the MCP service running as `monitoring-mcp`.
+On mts11, add the monitored account under the policy file's users mapping. Account selectors are matched exactly. The keywords system, user, and all are reserved. The retired both spelling is also reserved regardless of case. After a policy match, the server resolves the account through the local passwd database and constructs its session-bus address.
 
-```ini
-MCP_USER_ACCOUNTS=apps
-```
-
-For multiple managers, use a comma-separated list such as `apps,media`. Whitespace around entries in the allowlist is ignored. Account selectors are matched exactly. The keywords `system`, `user`, and `both` are reserved regardless of case, and the API recognizes them even with surrounding whitespace. A blank or unset allowlist disables explicit account selection. After an allowlist match, the server resolves the name in the local `/etc/passwd` database and constructs `unix:path=/run/user/<uid>/bus`.
-
-Each of `list_services`, `list_timers`, and `get_unit_status` requires `scope`. Use `"system"` for the system manager, `"user"` for the MCP process's own session bus, or a configured name such as `"apps"`. The tools reject `"both"`.
+Each of `list_services`, `list_timers`, and `get_unit_status` requires `scope`. Use `"system"` for the system manager, `"user"` for the MCP process's own session bus, or a configured name such as `"apps"`. The tools reject `"all"`.
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_unit_status","arguments":{"scope":"apps","unit":"audiobookshelf-app.service"}}}
@@ -83,7 +77,7 @@ The apps probe requires the connection and `Hello` rules above plus the exact ma
 
 ### Optional access policy
 
-Start the server with `--policy-file /etc/monitoring-mcp/policy.json`. Policy keys under `users` replace `MCP_USER_ACCOUNTS` when a file is configured. Without a file, monitoring uses the legacy scopes and account allowlist, and all unit control is forbidden. An explicitly configured file must be readable and valid at startup.
+Start the server with `--policy-file /etc/monitoring-mcp/policy.json`. Policy keys under `users` define the named managers. Without a file, monitoring supports only `system` and `user`, and all unit control is forbidden. An explicitly configured file must be readable and valid at startup.
 
 ```json
 {

@@ -1,8 +1,6 @@
-use std::{collections::HashSet, env, net::SocketAddr};
+use std::{env, net::SocketAddr};
 
 use thiserror::Error;
-
-use crate::domain::utils::is_hosting_account_name;
 
 use crate::rate_limit::{
     DEFAULT_BURST, DEFAULT_REQUESTS_PER_SECOND, MAX_BURST, MAX_REQUESTS_PER_SECOND, RateLimitPolicy,
@@ -13,7 +11,6 @@ const MIN_API_TOKEN_LENGTH: usize = 16;
 #[derive(Debug, Clone)]
 struct RawConfig {
     api_token: Option<String>,
-    user_accounts: Option<String>,
     bind_addr: Option<String>,
     bind_port: Option<String>,
     rate_limit_requests_per_second: Option<String>,
@@ -27,7 +24,6 @@ impl RawConfig {
     fn from_env() -> Self {
         Self {
             api_token: env::var("MCP_API_TOKEN").ok(),
-            user_accounts: env::var("MCP_USER_ACCOUNTS").ok(),
             bind_addr: env::var("BIND_ADDR").ok(),
             bind_port: env::var("BIND_PORT").ok(),
             rate_limit_requests_per_second: env::var("RATE_LIMIT_REQUESTS_PER_SECOND").ok(),
@@ -39,7 +35,6 @@ impl RawConfig {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub api_token: String,
-    pub user_accounts: HashSet<String>,
     pub bind_addr: String,
     pub bind_port: u16,
     pub rate_limit_requests_per_second: u32,
@@ -48,8 +43,6 @@ pub struct Config {
 
 #[derive(Clone, Copy, Debug, Error)]
 pub enum ConfigError {
-    #[error("MCP_USER_ACCOUNTS must contain comma-separated local account names")]
-    InvalidUserAccounts,
     #[error("MCP_API_TOKEN is required and must not be empty")]
     MissingApiToken,
     #[error("MCP_API_TOKEN must be at least {MIN_API_TOKEN_LENGTH} characters")]
@@ -122,7 +115,6 @@ impl Config {
 
         let config = Self {
             api_token,
-            user_accounts: parse_user_accounts(raw.user_accounts.as_deref())?,
             bind_addr,
             bind_port,
             rate_limit_requests_per_second,
@@ -150,24 +142,6 @@ impl Config {
         RateLimitPolicy::new(self.rate_limit_requests_per_second, self.rate_limit_burst)
             .expect("validated configuration must produce a valid rate-limit policy")
     }
-}
-
-/// Parses the explicit user-manager allowlist, treating unset and blank as empty.
-fn parse_user_accounts(raw: Option<&str>) -> Result<HashSet<String>, ConfigError> {
-    let raw = raw.unwrap_or_default().trim();
-    if raw.is_empty() {
-        return Ok(HashSet::new());
-    }
-    raw.split(',')
-        .map(str::trim)
-        .map(|name| {
-            if is_hosting_account_name(name) {
-                Ok(name.to_owned())
-            } else {
-                Err(ConfigError::InvalidUserAccounts)
-            }
-        })
-        .collect()
 }
 
 /// Parses an optional positive bounded integer, applying a default when absent.
@@ -204,36 +178,10 @@ mod tests {
     ) -> RawConfig {
         RawConfig {
             api_token: api_token.map(ToString::to_string),
-            user_accounts: None,
             bind_addr: bind_addr.map(ToString::to_string),
             bind_port: bind_port.map(ToString::to_string),
             rate_limit_requests_per_second: rate_limit_requests_per_second.map(ToString::to_string),
             rate_limit_burst: rate_limit_burst.map(ToString::to_string),
-        }
-    }
-
-    /// Parses explicit account names and rejects values reserved by the scope API or shaped as addresses.
-    #[test]
-    fn user_account_allowlist_accepts_only_account_names() {
-        assert!(parse_user_accounts(None).unwrap().is_empty());
-        assert_eq!(
-            parse_user_accounts(Some(" apps, media,apps ")).unwrap(),
-            HashSet::from(["apps".to_owned(), "media".to_owned()])
-        );
-        for malformed in [
-            "system",
-            "user",
-            "both",
-            " Both ",
-            "SYSTEM",
-            "1000",
-            "unix:path=/run/user/1000/bus",
-            "apps,,media",
-        ] {
-            assert!(matches!(
-                parse_user_accounts(Some(malformed)),
-                Err(ConfigError::InvalidUserAccounts)
-            ));
         }
     }
 

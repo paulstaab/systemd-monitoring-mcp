@@ -149,7 +149,7 @@ pub enum UnitAction {
 pub enum UnitScope {
     System,
     User,
-    Both,
+    All,
 }
 
 impl UnitScope {
@@ -158,7 +158,7 @@ impl UnitScope {
         match self {
             Self::System => "system",
             Self::User => "user",
-            Self::Both => "both",
+            Self::All => "all",
         }
     }
 }
@@ -294,7 +294,7 @@ pub trait UnitProvider: Send + Sync {
     /// Reads the current systemd manager state for one concrete scope.
     ///
     /// Implementations must return the manager `SystemState` value, such as
-    /// `running` or `degraded`, for `system` or `user` scopes. `both` is not a
+    /// `running` or `degraded`, for `system` or `user` scopes. The aggregate scope is not a
     /// valid status-check scope because the uptime endpoints report each manager
     /// independently.
     async fn system_state(&self, scope: UnitScope) -> Result<String, AppError>;
@@ -422,31 +422,26 @@ pub trait UnitProvider: Send + Sync {
 
 #[derive(Debug, Default)]
 pub struct DbusSystemdClient {
-    user_accounts: HashSet<String>,
     policy: Option<Policy>,
 }
 
 impl DbusSystemdClient {
-    /// Creates a D-Bus adapter with an empty explicit-account allowlist.
+    /// Creates an adapter with system and process-user monitoring and no control grants.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Creates a D-Bus adapter with the server-configured allowlist of local hosting accounts.
-    pub fn with_user_accounts(user_accounts: HashSet<String>) -> Self {
-        Self {
-            user_accounts,
-            ..Self::default()
-        }
-    }
-
-    /// Installs optional grants. Policy account keys replace the legacy named-account allowlist.
+    /// Installs optional grants. Policy user keys are the only source of named accounts.
     pub fn with_policy(mut self, policy: Option<Policy>) -> Self {
-        if let Some(policy) = &policy {
-            self.user_accounts = policy.users.keys().cloned().collect();
-        }
         self.policy = policy;
         self
+    }
+
+    /// Checks policy membership before looking up a named account or contacting its bus.
+    fn has_account(&self, account: &str) -> bool {
+        self.policy
+            .as_ref()
+            .is_some_and(|policy| policy.users.contains_key(account))
     }
 
     /// Selects the policy manager for an explicit name or for the system scope.
@@ -476,24 +471,20 @@ impl DbusSystemdClient {
     }
 
     /// Authorizes exact journal requests and resolves only accounts selected by scope.
-    /// An empty target filter is an authorized broad query with no visible records.
+    /// Without a policy, only system and process-user scopes are available. An empty
+    /// target filter is an authorized broad query with no visible records.
     async fn journal_targets(&self, query: &LogQuery) -> Result<Option<JournalTargets>, AppError> {
         let Some(policy) = &self.policy else {
-            let Some(account) = query.account.as_deref() else {
-                return Ok(None);
-            };
-            if !self.user_accounts.contains(account) {
-                return Err(unit_access_denied());
+            if query.account.is_some() || query.scope == UnitScope::All {
+                return Err(AppError::bad_request(
+                    "invalid_scope",
+                    "Without a policy, log scope must be system or user",
+                ));
             }
-            let unit = query.unit.as_deref().ok_or_else(unit_access_denied)?;
-            let uid = resolve_journal_uid(account).await?;
-            return Ok(Some(JournalTargets::from([(
-                Some(uid),
-                HashSet::from([unit.to_owned()]),
-            )])));
+            return Ok(None);
         };
         let mut targets = JournalTargets::new();
-        if query.account.is_none() && matches!(query.scope, UnitScope::System | UnitScope::Both) {
+        if query.account.is_none() && matches!(query.scope, UnitScope::System | UnitScope::All) {
             let mut units = journal_units(&policy.system, query.unit.as_deref());
             units.retain(|unit| !user_manager_wrapper(unit));
             if !units.is_empty() {
@@ -509,7 +500,7 @@ impl DbusSystemdClient {
             if !units.is_empty() {
                 targets.insert(Some(resolve_journal_uid(account).await?), units);
             }
-        } else if query.scope == UnitScope::Both {
+        } else if query.scope == UnitScope::All {
             for (account, manager) in &policy.users {
                 let units = journal_units(manager, query.unit.as_deref());
                 if !units.is_empty()
@@ -720,7 +711,7 @@ impl DbusSystemdClient {
     }
 }
 
-/// Combines system-scope and user-scope unit rows for `scope=both` behavior.
+/// Combines system-scope and user-scope unit rows for `scope=all` behavior.
 ///
 /// This helper preserves partial-result semantics: if one scope fails and the
 /// other succeeds, the successful scope rows are returned. Only when both scope
@@ -744,7 +735,7 @@ where
             system_failed = true;
             warn!(
                 error = %err,
-                "failed to list system {} while scope=both",
+                "failed to list system {} while scope=all",
                 unit_kind
             );
             Vec::new()
@@ -758,7 +749,7 @@ where
             user_failed = true;
             warn!(
                 error = %err,
-                "failed to list user {} while scope=both",
+                "failed to list user {} while scope=all",
                 unit_kind
             );
             Vec::new()
@@ -787,9 +778,11 @@ impl UnitProvider for DbusSystemdClient {
         {
             return Err(health_denied());
         }
-        user_manager::query(&self.user_accounts, account, |connection| async move {
-            user_manager::system_state(&connection).await
-        })
+        user_manager::query(
+            self.has_account(account),
+            account,
+            |connection| async move { user_manager::system_state(&connection).await },
+        )
         .await
     }
 
@@ -842,7 +835,7 @@ impl UnitProvider for DbusSystemdClient {
             UnitScope::System | UnitScope::User => {
                 self.list_service_units_for_single_scope(scope).await
             }
-            UnitScope::Both => combine_scope_rows_by_key(
+            UnitScope::All => combine_scope_rows_by_key(
                 self.list_service_units_for_single_scope(UnitScope::System)
                     .await,
                 self.list_service_units_for_single_scope(UnitScope::User)
@@ -864,7 +857,7 @@ impl UnitProvider for DbusSystemdClient {
         scope: UnitScope,
         transition_limit: usize,
     ) -> Result<serde_json::Value, AppError> {
-        if scope == UnitScope::Both {
+        if scope == UnitScope::All {
             return Err(AppError::bad_request(
                 "invalid_scope",
                 "unit inspection requires system or user scope",
@@ -959,12 +952,16 @@ impl UnitProvider for DbusSystemdClient {
         let Some(account) = query.account.as_deref() else {
             return Ok(query.select_page(self.list_service_units(query.scope).await?));
         };
-        user_manager::query(&self.user_accounts, account, |connection| async move {
-            user_manager::list_services(&connection, account, query, |unit| {
-                self.allows_unit(query.scope, Some(account), unit, Permission::Read)
-            })
-            .await
-        })
+        user_manager::query(
+            self.has_account(account),
+            account,
+            |connection| async move {
+                user_manager::list_services(&connection, account, query, |unit| {
+                    self.allows_unit(query.scope, Some(account), unit, Permission::Read)
+                })
+                .await
+            },
+        )
         .await
     }
 
@@ -977,12 +974,16 @@ impl UnitProvider for DbusSystemdClient {
             let timers = self.list_timer_units(query.scope).await?;
             return Ok(query.select_page(timers, Utc::now()));
         };
-        user_manager::query(&self.user_accounts, account, |connection| async move {
-            user_manager::list_timers(&connection, account, query, |unit| {
-                self.allows_unit(query.scope, Some(account), unit, Permission::Read)
-            })
-            .await
-        })
+        user_manager::query(
+            self.has_account(account),
+            account,
+            |connection| async move {
+                user_manager::list_timers(&connection, account, query, |unit| {
+                    self.allows_unit(query.scope, Some(account), unit, Permission::Read)
+                })
+                .await
+            },
+        )
         .await
     }
 
@@ -1000,19 +1001,28 @@ impl UnitProvider for DbusSystemdClient {
         let Some(account) = account else {
             return self.get_unit_status(unit, scope, transition_limit).await;
         };
+        if !self.has_account(account) {
+            return Err(user_manager::unavailable());
+        }
         if !self.allows_unit(scope, Some(account), unit, Permission::Read) {
             return Err(unit_access_denied());
         }
-        user_manager::query(&self.user_accounts, account, |connection| async move {
-            user_manager::unit_status(
-                &connection,
-                Some(account),
-                unit,
-                self.policy.is_some(),
-                |dependency| self.allows_unit(scope, Some(account), dependency, Permission::Read),
-            )
-            .await
-        })
+        user_manager::query(
+            self.has_account(account),
+            account,
+            |connection| async move {
+                user_manager::unit_status(
+                    &connection,
+                    Some(account),
+                    unit,
+                    self.policy.is_some(),
+                    |dependency| {
+                        self.allows_unit(scope, Some(account), dependency, Permission::Read)
+                    },
+                )
+                .await
+            },
+        )
         .await
     }
 
@@ -1027,9 +1037,11 @@ impl UnitProvider for DbusSystemdClient {
             return Err(unit_access_denied());
         }
         if let Some(account) = account {
-            return user_manager::query(&self.user_accounts, account, |connection| async move {
-                user_manager::main_start(&connection, unit).await
-            })
+            return user_manager::query(
+                self.has_account(account),
+                account,
+                |connection| async move { user_manager::main_start(&connection, unit).await },
+            )
             .await;
         }
         if self.policy.is_none() {
@@ -1047,7 +1059,7 @@ impl UnitProvider for DbusSystemdClient {
     async fn recent_journal_logs(&self, query: &LogQuery) -> Result<LogQueryResult, AppError> {
         let mut query = query.clone();
         if self.policy.is_some() {
-            query.scope = UnitScope::Both;
+            query.scope = UnitScope::All;
         }
         self.list_journal_logs(&query).await
     }
@@ -1085,7 +1097,7 @@ impl UnitProvider for DbusSystemdClient {
             return Err(manage_denied());
         }
         let job = if let Some(account) = account {
-            user_manager::query(&self.user_accounts, account, |connection| async move {
+            user_manager::query(self.has_account(account), account, |connection| async move {
                 user_manager::control_unit(&connection, unit, action).await
             })
             .await?
@@ -1123,7 +1135,7 @@ impl UnitProvider for DbusSystemdClient {
             UnitScope::System | UnitScope::User => {
                 self.list_timer_units_for_single_scope(scope).await
             }
-            UnitScope::Both => combine_scope_rows_by_key(
+            UnitScope::All => combine_scope_rows_by_key(
                 self.list_timer_units_for_single_scope(UnitScope::System)
                     .await,
                 self.list_timer_units_for_single_scope(UnitScope::User)
@@ -1144,8 +1156,8 @@ async fn dbus_connection_for_scope(scope: UnitScope) -> Result<Connection, AppEr
         UnitScope::User => Connection::session().await.map_err(|err| {
             AppError::internal(format!("failed to connect to user session dbus: {err}"))
         }),
-        UnitScope::Both => Err(AppError::internal(
-            "dbus_connection_for_scope requires a concrete scope, got both",
+        UnitScope::All => Err(AppError::internal(
+            "dbus_connection_for_scope requires a concrete scope, got all",
         )),
     }
 }
@@ -1180,7 +1192,7 @@ async fn list_units_rows(
 /// Maps raw D-Bus rows into service DTOs and sorts deterministically by unit name.
 ///
 /// Non-service units are filtered out and every row is tagged with its source
-/// manager scope so `scope=both` responses can preserve duplicate unit names.
+/// manager scope so `scope=all` responses can preserve duplicate unit names.
 fn map_and_sort_service_units(raw_units: Vec<RawUnit>, scope: UnitScope) -> Vec<UnitStatus> {
     let mut units: Vec<UnitStatus> = raw_units
         .into_iter()
@@ -1810,7 +1822,7 @@ fn read_journal_logs(
         (None, UnitScope::User) => {
             open_options.current_user(true);
         }
-        (None, UnitScope::Both) => {}
+        (None, UnitScope::All) => {}
     }
     let mut reader = open_options
         .open()
@@ -2139,7 +2151,7 @@ fn read_unit_transitions(
         UnitScope::User => {
             options.current_user(true);
         }
-        UnitScope::Both => {
+        UnitScope::All => {
             return Err(AppError::bad_request(
                 "invalid_scope",
                 "transition lookup requires a concrete scope",
@@ -2201,7 +2213,7 @@ fn select_unit_for_scope(
     match scope {
         UnitScope::System => system_unit,
         UnitScope::User => user_unit,
-        UnitScope::Both => system_unit.or(user_unit),
+        UnitScope::All => system_unit.or(user_unit),
     }
 }
 

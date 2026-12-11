@@ -69,14 +69,14 @@ pub(super) fn status_error(error: QueryError) -> AppError {
 
 /// Looks up an allowlisted local account and queries its session bus within one deadline.
 pub(super) async fn query<T, F>(
-    allowlist: &HashSet<String>,
+    allowed: bool,
     account: &str,
     run: impl FnOnce(Connection) -> F,
 ) -> Result<T, AppError>
 where
     F: Future<Output = Result<T, QueryError>>,
 {
-    query_with(allowlist, account, lookup_local_uid, |address| async move {
+    query_with(allowed, account, lookup_local_uid, |address| async move {
         let connection = Builder::address(address.as_str()).build().await?;
         run(connection).await
     })
@@ -85,7 +85,7 @@ where
 
 /// Runs lookup and bus work only for an allowlisted account, keeping diagnostics server-side.
 async fn query_with<T, L, LF, R, RF>(
-    allowlist: &HashSet<String>,
+    allowed: bool,
     account: &str,
     lookup: L,
     run: R,
@@ -96,7 +96,7 @@ where
     R: FnOnce(String) -> RF,
     RF: Future<Output = Result<T, QueryError>>,
 {
-    if !allowlist.contains(account) {
+    if !allowed {
         warn!("user manager account is not allowlisted");
         return Err(unavailable());
     }
@@ -480,6 +480,7 @@ async fn read_unit(
 }
 
 /// Inspects a unit and its approved direct dependencies using individual properties.
+/// Dependencies without read access are omitted before failure classification.
 /// Journal history is unavailable for explicit account selections.
 pub(super) async fn unit_status(
     connection: &Connection,
@@ -495,16 +496,19 @@ pub(super) async fn unit_status(
     if canonical {
         require_canonical(connection, path, name).await?;
     }
-    let requires: Vec<String> = property(connection, path, UNIT, "Requires")
+    let mut requires: Vec<String> = property(connection, path, UNIT, "Requires")
         .await?
         .unwrap_or_default();
-    let wants: Vec<String> = property(connection, path, UNIT, "Wants")
+    let mut wants: Vec<String> = property(connection, path, UNIT, "Wants")
         .await?
         .unwrap_or_default();
+    // The classifier treats every absent dependency row as missing. Filter both
+    // relationships before fetching rows so denied names never reach it.
+    requires.retain(|name| allows(name));
+    wants.retain(|name| allows(name));
     let names = requires
         .iter()
         .chain(&wants)
-        .filter(|name| allows(name))
         .cloned()
         .collect::<HashSet<_>>();
     let rows: Vec<Option<RawUnit>> = stream::iter(names)
@@ -588,14 +592,14 @@ mod tests {
     async fn availability_failures_are_indistinguishable() {
         let allowlist = HashSet::from(["apps".to_owned()]);
         let denied = query_with::<(), _, _, _, _>(
-            &allowlist,
+            allowlist.contains("unix:path=/run/user/1234/bus"),
             "unix:path=/run/user/1234/bus",
             |_| async { panic!("deny before account lookup") },
             |_| async { panic!("deny before socket access") },
         )
         .await;
         let lookup = query_with::<(), _, _, _, _>(
-            &allowlist,
+            allowlist.contains("apps"),
             "apps",
             |_| async { Err(std::io::Error::other("invalid local account record").into()) },
             |_| async { panic!("failed lookup must prevent socket access") },
@@ -615,7 +619,7 @@ mod tests {
         ];
         for error in dbus_failures {
             let result = query_with::<(), _, _, _, _>(
-                &allowlist,
+                allowlist.contains("apps"),
                 "apps",
                 |_| async { Ok(1234) },
                 |address| async move {
@@ -634,7 +638,7 @@ mod tests {
         let allowlist = HashSet::from(["apps".to_owned(), "media".to_owned()]);
         for (account, uid) in [("apps", 1234), ("media", 2345)] {
             let address = query_with(
-                &allowlist,
+                allowlist.contains(account),
                 account,
                 |name| async move {
                     assert_eq!(name, account);
