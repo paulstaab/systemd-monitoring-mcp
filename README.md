@@ -28,11 +28,9 @@ that takes care of TLS termination and restricts network access.
 
 **DO NOT EXPOSE THIS TO THE INTERNET!**
 
-See [Security and Threat Model](docs/security.md) for the authenticated-client and runaway-agent
-threat boundary, attack scenarios, controls, and residual risks. The server permits read-only,
-non-secret monitoring disclosure and accepts denial-of-service risk only from token-holding clients,
-but it must not permit persistent host/workload modification or intentional secret disclosure. Because
-it uses plain HTTP and a static bearer token, use TLS and network access controls whenever traffic crosses an untrusted network.
+The server exposes non-secret monitoring data and policy-authorized unit control. The control API
+queues systemd jobs. Units can run their own workload actions when those jobs execute. Use TLS and
+network access controls whenever traffic crosses an untrusted network. [Security and threat model](docs/security.md)
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
@@ -195,4 +193,4 @@ cargo test
 
 - `list_logs` requires UTC RFC3339 timestamps with `Z` suffix for `start_utc` and `end_utc`.
 - Time windows over 7 days require `allow_large_window=true`.
-- Timer and service tooling are read-only and do not mutate systemd state.
+- `manage_unit` supports start, stop, and restart only with an explicit policy grant. Launch with `--policy-file PATH` to configure per-manager and per-unit grants. [Policy example and deployment guide](docs/user-manager-monitoring.md#optional-access-policy)

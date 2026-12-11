@@ -31,6 +31,8 @@ pub(super) enum QueryError {
     Dbus(#[from] Error),
     #[error("systemd service unit was not found")]
     UnitNotFound,
+    #[error("the resolved unit has a different canonical name")]
+    NonCanonicalUnit,
 }
 
 /// Returns the public error shared by all selected user-manager availability failures.
@@ -39,6 +41,30 @@ pub(super) fn unavailable() -> AppError {
         "user_scope_unavailable",
         "Requested user scope is unavailable",
     )
+}
+
+/// Converts control or canonical-name errors into stable API errors.
+pub(super) fn public_error(error: QueryError) -> AppError {
+    match error {
+        QueryError::NonCanonicalUnit => {
+            AppError::forbidden("unit_alias_denied", "Use the canonical unit name")
+        }
+        QueryError::UnitNotFound => {
+            AppError::bad_request("unit_not_found", "systemd unit was not found")
+        }
+        _ => AppError::bad_request(
+            "unit_control_unavailable",
+            "Unit control outcome is unavailable",
+        ),
+    }
+}
+
+/// Reports canonical or missing status targets and hides transport diagnostics.
+pub(super) fn status_error(error: QueryError) -> AppError {
+    match error {
+        QueryError::NonCanonicalUnit | QueryError::UnitNotFound => public_error(error),
+        _ => AppError::internal("systemd unit status unavailable"),
+    }
 }
 
 /// Looks up an allowlisted local account and queries its session bus within one deadline.
@@ -82,6 +108,7 @@ where
     .await
     {
         Ok(Ok(value)) => Ok(value),
+        Ok(Err(QueryError::NonCanonicalUnit)) => Err(public_error(QueryError::NonCanonicalUnit)),
         Ok(Err(QueryError::UnitNotFound)) => Err(AppError::bad_request(
             "unit_not_found",
             "systemd service unit was not found",
@@ -99,7 +126,7 @@ where
 
 /// Resolves the exact account name in the local passwd file on a blocking worker.
 /// A missing account or invalid UID fails lookup before a connection is attempted.
-async fn lookup_local_uid(account: String) -> Result<u32, QueryError> {
+pub(super) async fn lookup_local_uid(account: String) -> Result<u32, QueryError> {
     Ok(tokio::task::spawn_blocking(move || {
         let passwd = std::fs::read_to_string("/etc/passwd")?;
         passwd
@@ -141,6 +168,69 @@ where
         .call_with_flags(method, MethodFlags::NO_AUTO_START, body)
         .await?
         .ok_or(Error::InvalidReply)
+}
+
+/// Reads Manager.SystemState using only an uncached Properties.Get on the manager object.
+pub(super) async fn system_state(connection: &Connection) -> Result<String, QueryError> {
+    let value: OwnedVariant = call(
+        connection,
+        MANAGER_PATH,
+        PROPERTIES,
+        "Get",
+        &(MANAGER, "SystemState"),
+    )
+    .await?;
+    Ok(String::try_from(value)?)
+}
+
+/// Ensures the unit object belongs to the exact authorized canonical unit.
+async fn require_canonical(
+    connection: &Connection,
+    path: &OwnedObjectPath,
+    unit: &str,
+) -> Result<(), QueryError> {
+    if property::<String>(connection, path, UNIT, "Id")
+        .await?
+        .as_deref()
+        != Some(unit)
+    {
+        return Err(QueryError::NonCanonicalUnit);
+    }
+    Ok(())
+}
+
+/// Loads the target if necessary and queues an action on its exact canonical unit object.
+pub(super) async fn control_unit(
+    connection: &Connection,
+    unit: &str,
+    action: UnitAction,
+) -> Result<OwnedObjectPath, QueryError> {
+    let path: OwnedObjectPath =
+        call(connection, MANAGER_PATH, MANAGER, "LoadUnit", &(unit,)).await?;
+    require_canonical(connection, &path, unit).await?;
+    let method = match action {
+        UnitAction::Start => "Start",
+        UnitAction::Stop => "Stop",
+        UnitAction::Restart => "Restart",
+    };
+    Ok(call(connection, path.as_str(), UNIT, method, &("fail",)).await?)
+}
+
+/// Reads the named service's main-process start time. A zero or missing timestamp is unavailable.
+pub(super) async fn main_start(
+    connection: &Connection,
+    unit: &str,
+) -> Result<Option<DateTime<Utc>>, QueryError> {
+    let path: OwnedObjectPath =
+        call(connection, MANAGER_PATH, MANAGER, "GetUnit", &(unit,)).await?;
+    require_canonical(connection, &path, unit).await?;
+    Ok(
+        property::<u64>(connection, &path, SERVICE, "ExecMainStartTimestamp")
+            .await?
+            .filter(|value| *value != 0)
+            .and_then(|value| i64::try_from(value).ok())
+            .and_then(DateTime::from_timestamp_micros),
+    )
 }
 
 /// Reads a single live property, leaving unknown optional properties and unloaded objects empty.
@@ -218,11 +308,11 @@ async fn list_rows(connection: &Connection) -> Result<Vec<RawUnit>, Error> {
 /// Enriches a selected service on the same connection that supplied its object path.
 async fn enrich_service(
     connection: &Connection,
-    account: &str,
+    account: Option<&str>,
     path: &OwnedObjectPath,
     status: &mut UnitStatus,
 ) -> Result<(), QueryError> {
-    status.account = Some(account.to_owned());
+    status.account = account.map(str::to_owned);
     status.unit_file_state = property(connection, path, UNIT, "UnitFileState").await?;
     status.since_utc = read_timestamp(connection, path, UNIT, "ActiveEnterTimestamp").await?;
     status.main_pid = property(connection, path, SERVICE, "MainPID")
@@ -245,13 +335,15 @@ async fn read_timestamp(
         .and_then(format_systemd_timestamp_usec))
 }
 
-/// Lists services using only ListUnits fields for selection, then enriches the returned page.
+/// Applies the caller’s unit policy and ListUnits filters before enriching the returned page.
 pub(super) async fn list_services(
     connection: &Connection,
     account: &str,
     query: &ServiceListQuery,
+    allows: impl Fn(&str) -> bool,
 ) -> Result<Pagination<UnitStatus>, QueryError> {
-    let rows = list_rows(connection).await?;
+    let mut rows = list_rows(connection).await?;
+    rows.retain(|row| allows(&row.name));
     let paths = rows
         .iter()
         .filter(|row| row.name.ends_with(".service"))
@@ -261,7 +353,7 @@ pub(super) async fn list_services(
     let paths = &paths;
     page.rows = stream::iter(page.rows)
         .map(|mut row| async move {
-            enrich_service(connection, account, &paths[&row.unit], &mut row).await?;
+            enrich_service(connection, Some(account), &paths[&row.unit], &mut row).await?;
             Ok::<_, QueryError>(row)
         })
         .buffered(MAX_IN_FLIGHT_UNITS)
@@ -271,14 +363,19 @@ pub(super) async fn list_services(
 }
 
 /// Reads timestamps needed to select timer candidates, then fills output properties for the page.
-/// A missing timestamp fetched during selection stays missing for the rest of the request.
+/// Applies the caller’s unit policy before any property reads. Missing timestamps stay missing.
 pub(super) async fn list_timers(
     connection: &Connection,
     account: &str,
     query: &TimerListQuery,
+    allows: impl Fn(&str) -> bool,
 ) -> Result<Pagination<TimerItem>, QueryError> {
     let mut rows = list_rows(connection).await?;
-    rows.retain(|row| row.name.ends_with(".timer") && query.matches(&row.name, &row.active_state));
+    rows.retain(|row| {
+        allows(&row.name)
+            && row.name.ends_with(".timer")
+            && query.matches(&row.name, &row.active_state)
+    });
     let paths = rows
         .iter()
         .map(|row| (row.name.clone(), row.unit_path.clone()))
@@ -307,6 +404,7 @@ pub(super) async fn list_timers(
     }
     let now = Utc::now();
     let mut page = query.select_page(candidates, now);
+    let allows = &allows;
     page.rows = stream::iter(page.rows)
         .map(|mut row| async move {
             let path = &paths[&row.unit];
@@ -323,6 +421,11 @@ pub(super) async fn list_timers(
             row.trigger_unit = property::<String>(connection, path, TIMER, "Unit")
                 .await?
                 .filter(|name| !name.is_empty());
+            if let Some(trigger) = &row.trigger_unit
+                && !allows(trigger)
+            {
+                row.trigger_unit = None;
+            }
             if query.include_persistent {
                 row.persistent = property(connection, path, TIMER, "Persistent").await?;
             }
@@ -376,17 +479,22 @@ async fn read_unit(
     }))
 }
 
-/// Inspects one service and its direct dependencies via GetUnit and individual properties.
+/// Inspects a unit and its approved direct dependencies using individual properties.
 /// Journal history is unavailable for explicit account selections.
 pub(super) async fn unit_status(
     connection: &Connection,
-    account: &str,
+    account: Option<&str>,
     name: &str,
+    canonical: bool,
+    allows: impl Fn(&str) -> bool,
 ) -> Result<serde_json::Value, QueryError> {
     let raw = read_unit(connection, name.to_owned(), true)
         .await?
         .ok_or(QueryError::UnitNotFound)?;
     let path = &raw.unit_path;
+    if canonical {
+        require_canonical(connection, path, name).await?;
+    }
     let requires: Vec<String> = property(connection, path, UNIT, "Requires")
         .await?
         .unwrap_or_default();
@@ -396,10 +504,21 @@ pub(super) async fn unit_status(
     let names = requires
         .iter()
         .chain(&wants)
+        .filter(|name| allows(name))
         .cloned()
         .collect::<HashSet<_>>();
     let rows: Vec<Option<RawUnit>> = stream::iter(names)
-        .map(|name| read_unit(connection, name, false))
+        .map(|name| async move {
+            let row = read_unit(connection, name, false).await?;
+            if canonical && let Some(row) = &row {
+                match require_canonical(connection, &row.unit_path, &row.name).await {
+                    Err(QueryError::NonCanonicalUnit) => return Ok(None),
+                    Err(error) => return Err(error),
+                    Ok(()) => {}
+                }
+            }
+            Ok::<_, QueryError>(row)
+        })
         .buffered(MAX_IN_FLIGHT_UNITS)
         .try_collect()
         .await?;
@@ -413,8 +532,19 @@ pub(super) async fn unit_status(
         }
     }
     let path = raw.unit_path.clone();
-    let mut status = raw.into_service_status(UnitScope::User);
-    enrich_service(connection, account, &path, &mut status).await?;
+    let scope = if account.is_some() {
+        UnitScope::User
+    } else {
+        UnitScope::System
+    };
+    let mut status = raw.into_service_status(scope);
+    if name.ends_with(".service") {
+        enrich_service(connection, account, &path, &mut status).await?;
+    } else {
+        status.account = account.map(str::to_owned);
+        status.unit_file_state = property(connection, &path, UNIT, "UnitFileState").await?;
+        status.since_utc = read_timestamp(connection, &path, UNIT, "ActiveEnterTimestamp").await?;
+    }
     let mut value = serde_json::to_value(status).expect("unit status serialization");
     value["failed_dependencies"] = serde_json::json!(dependencies);
     value["recent_transitions"] = serde_json::json!([]);

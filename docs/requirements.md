@@ -42,7 +42,7 @@ Startup behavior:
 - `POST /` must not act as an MCP alias.
 - `GET /health` may be exposed as an operational endpoint and must not expose sensitive information.
 - `GET /systemd/system/status` may be exposed as an authenticated operational endpoint for system manager checks.
-- `GET /systemd/user/status` may be exposed as an authenticated operational endpoint for user manager checks.
+- `GET /systemd/{account}/status` must authenticate the caller and query only accounts in `MCP_USER_ACCOUNTS` using the existing named-account session bus. The former self-user status route is removed. Named responses with an observed state identify the account. Query failures return structured `503` with `systemd_query_unavailable`. An observed non-running state returns structured `503` with `systemd_not_running`.
 - Systemd status endpoints must return `200 OK` with `scope` and `status` when the manager reports `running`.
 - Systemd status endpoints must return `503 Service Unavailable` with structured HTTP error shape when the manager reports any non-running state, including `degraded`.
 - Discovery metadata endpoint (`/.well-known/mcp`) may be exposed publicly and must advertise MCP endpoint path(s) only.
@@ -81,15 +81,17 @@ Startup behavior:
   - `list_services`: lists service-unit status records.
   - `list_timers`: lists timer-unit scheduling and trigger state.
   - `list_logs`: queries journald logs.
+  - `get_unit_status`: inspects a unit and permitted dependencies.
+  - `manage_unit`: queues an explicitly authorized start, stop, or restart.
 
 User manager selection:
 
 - `list_services`, `list_timers`, and `get_unit_status` require an explicit `scope` of `system`, `user`, or a local hosting account name. The built-in keywords ignore case and surrounding whitespace. An omitted or blank scope, any variant of `both`, or a malformed account name is invalid.
-- The reserved `user` scope uses the server process's session bus. The reserved `system` scope uses the system manager. Any other accepted scope selects one configured hosting account by its exact name, including case and with no surrounding whitespace.
+- Without a policy file, the reserved `user` scope uses the server process's session bus. The reserved `system` scope uses the system manager. Any other accepted scope selects one configured hosting account by its exact name, including case and with no surrounding whitespace.
 - The server must check the configured allowlist before looking up an account, resolve its UID using the local account database, and connect only to `unix:path=/run/user/<uid>/bus`. The API accepts account names only.
 - An unconfigured account, failed lookup, missing or unreachable socket, D-Bus connection or authorization failure, or selected-manager deadline expiry must return `user_scope_unavailable` with message `Requested user scope is unavailable` and empty details. Failure-specific diagnostics belong in server logs.
 - Selected user records include `account` in detailed and summary output. Listings identify the selected account even if filters leave no rows.
-- Selected managers are queried live using read-only D-Bus methods and individual property reads. Existing listing filters and result limits apply. Selected-account unit status reports live unit and dependency state and returns an empty `recent_transitions` array because journal access is outside account selection.
+- Selected managers are queried live using read-only D-Bus methods and individual property reads. Existing listing filters and result limits apply. Selected-account unit status reports live unit and dependency state and returns an empty `recent_transitions` array because transition history is outside named-account status.
 - Selected-account listings must apply filters available from `ListUnits` before reading unit properties. Reads used only for the output occur after pagination. Timer sorts or filters that depend on a timestamp may read that timestamp for eligible candidates before pagination.
 - Selected-account listings must preserve rows and return null for properties reported as unknown or for unit objects unloaded after enumeration. Authorization and transport errors must still fail the query.
 
@@ -133,7 +135,7 @@ User manager selection:
 
 `list_logs` behavior:
 - Input parameters:
-  - `scope` optional journal scope selector (`system`, `user`, `both`), default `system`.
+  - `scope` optional journal scope selector (`system`, `user`, `both`, or a configured account name), default `system`.
   - `priority` optional minimum severity threshold (`0..7`) or aliases (`emerg`, `alert`, `crit`, `err`, `warning`, `notice`, `info`, `debug`).
   - `unit` optional systemd unit identifier.
   - `start_utc` required RFC3339 UTC timestamp (`Z` suffix).
@@ -244,19 +246,19 @@ Security objective:
 Case 1 — network access without a valid token:
 - The actor must not be able to invoke MCP capabilities or authenticated operational endpoints.
 - The actor must not obtain host monitoring data or secrets.
-- The actor must not make persistent changes to the host or its workloads through this server.
+- The server must not expose direct persistent configuration changes. Started units can have their own workload side effects.
 - The actor must not trigger monitoring-provider work; authentication must fail before provider access.
 - The actor may obtain the fixed public health response, public discovery metadata, and network-level signals. These are accepted non-critical disclosures.
 
 Case 2 — network access with a valid token, including a malicious client or runaway agent:
-- The actor may invoke documented read-only monitoring capabilities and obtain the non-critical monitoring information they return.
+- The actor may invoke policy-authorized monitoring and explicitly granted unit control.
 - The actor must not obtain intentionally held secrets, including credentials, tokens, environment secrets, host mount sources, or other secret-bearing provider fields.
-- The actor must not make persistent changes to the host or its workloads through this server.
+- The server must not expose direct persistent configuration changes. Started units can have their own workload side effects.
 - Denial of service against the server is an accepted risk for this actor.
 
 For both cases:
 - No response or application log may intentionally expose secrets.
-- All current and future MCP capabilities and provider adapters must remain read-only. Mutating systemd, journal, process, filesystem, container, pod, network, package, or host-configuration operations are out of scope.
+- Systemd unit control is limited to the policy-authorized transient operations below. Persistent systemd configuration changes and mutation of other providers are out of scope.
 - Data that an application writes into an otherwise permitted free-form monitoring field, especially a journal message, cannot be reliably classified as secret. Operators must not write secrets to monitoring sources exposed by this server.
 
 Token validation:
@@ -277,7 +279,7 @@ Input Validation:
 - All tool and resource input parameters must be strictly validated.
 
 Tool safety constraints:
-- Timer tooling must remain read-only and must not start, stop, or modify timers/services.
+- Listing and status tools must only read state.
 - Provider inputs must be strictly validated and passed through typed APIs or fixed argument vectors without shell interpretation.
 - Authentication, validation, and client-facing provider failures must not include host-derived diagnostics or secret data.
 - Response minimization and log redaction must exclude known secret-bearing fields, credentials, environment values, and host mount sources.
@@ -359,3 +361,11 @@ Sensitive data handling:
 - `health_config` may contain only sanitized `test` argv and non-secret timing/retry fields: `interval`, `timeout`, `start_period`, `start_interval`, and `retries`.
 - Credential detection is case-insensitive and covers password, secret, token, credential, authorization, bearer, API-key, and API-key spelling variants in `--name value`, `--name=value`, and `NAME=value` forms.
 - Mount entries may contain type, container destination, and read-only state only.
+
+## 8. Unit access policy and control
+
+- Optional `--policy-file PATH` loads a version 1 JSON object with `system` and `users` manager definitions at startup. Each manager has optional `manager` permissions and a `units` mapping of canonical unit names to permissions. Reject missing, unreadable, malformed, or invalid explicitly configured files.
+- With a policy, default to denial. Manager `read` authorizes manager health probes. Unit `read` authorizes live status and listing visibility, including dependency status and counts. Unit `logs` authorizes logs independently, and unit `manage` authorizes control independently. The policy's user keys select named managers. The legacy process-user scope is unavailable with a policy, since the policy addresses user managers by name.
+- With no policy, preserve legacy monitoring, including the configured named-account allowlist. Control requires a loaded policy and an explicit `manage` grant in all cases.
+- Restrict journal records before counts, summaries, limits, and cursor continuation. Match named records by exact `_SYSTEMD_OWNER_UID` and `_SYSTEMD_USER_UNIT`. Match system records by exact `_SYSTEMD_UNIT`. Exclude user-managed records and any enclosing `user@UID.service` units. The logs resource returns the union of approved units and returns an empty list when nothing is granted. Broad `list_logs` requests are filtered to permitted units within their scope. Suppress legacy journal transition history in policy mode.
+- `manage_unit` accepts a concrete `scope`, canonical `unit` and action `start`, `stop`, or `restart`. Check the exact grant before D-Bus I/O. Verify the canonical unit identity and use the resolved unit object with fixed job mode `fail`. Return the queued job path without claiming completion. Control requires a request ID and is unavailable for notifications.

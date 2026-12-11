@@ -16,6 +16,9 @@ SERVER_LOG="$(mktemp -t systemd-monitoring-mcp-smoke.XXXXXX.log)"
 SERVER_PID=""
 
 cleanup() {
+  if [[ -n "${smoke_policy:-}" ]]; then
+    rm -f "$smoke_policy"
+  fi
   if [[ -n "$SERVER_PID" ]] && kill -0 "$SERVER_PID" 2>/dev/null; then
     kill "$SERVER_PID" 2>/dev/null || true
     wait "$SERVER_PID" 2>/dev/null || true
@@ -138,28 +141,20 @@ check_systemd_available() {
   echo "[smoke] busctl/dbus-send not found; proceeding after socket-level availability check"
 }
 
-user_systemd_available() {
-  if command -v busctl >/dev/null 2>&1; then
-    busctl --user call \
-      org.freedesktop.systemd1 \
-      /org/freedesktop/systemd1 \
-      org.freedesktop.DBus.Peer \
-      Ping >/dev/null 2>&1
-    return $?
-  fi
+if [[ -n "${SMOKE_USER_ACCOUNT:-}" ]]; then
+  [[ "$SMOKE_USER_ACCOUNT" =~ ^[a-zA-Z0-9._-]+\$?$ ]] || fail "invalid SMOKE_USER_ACCOUNT"
+fi
 
-  if command -v dbus-send >/dev/null 2>&1; then
-    dbus-send --session \
-      --dest=org.freedesktop.systemd1 \
-      --type=method_call \
-      --print-reply \
-      /org/freedesktop/systemd1 \
-      org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1
-    return $?
-  fi
-
-  return 1
-}
+policy_args=()
+if [[ -n "${SMOKE_JOURNAL_UNIT:-}" ]]; then
+  [[ -n "${SMOKE_USER_ACCOUNT:-}" ]] || fail "SMOKE_JOURNAL_UNIT requires SMOKE_USER_ACCOUNT"
+  command -v jq >/dev/null || fail "restricted journal smoke test requires jq"
+  command -v journalctl >/dev/null || fail "restricted journal smoke test requires journalctl"
+  smoke_policy="$(mktemp)"
+  jq -cn --arg account "$SMOKE_USER_ACCOUNT" --arg unit "$SMOKE_JOURNAL_UNIT" \
+    '{version:1,system:{manager:["read"]},users:{($account):{manager:["read"],units:{($unit):["read","logs"]}}}}' >"$smoke_policy"
+  policy_args=(--policy-file "$smoke_policy")
+fi
 
 check_binary_available
 check_systemd_available
@@ -171,7 +166,7 @@ MCP_API_TOKEN="$TOKEN" \
   BIND_PORT="$PORT" \
   RATE_LIMIT_REQUESTS_PER_SECOND="$RATE_LIMIT_REQUESTS_PER_SECOND" \
   RATE_LIMIT_BURST="$RATE_LIMIT_BURST" \
-  "$BINARY_PATH" >"$SERVER_LOG" 2>&1 &
+  "$BINARY_PATH" "${policy_args[@]}" >"$SERVER_LOG" 2>&1 &
 SERVER_PID="$!"
 
 wait_for_health || fail "server did not become healthy in time"
@@ -203,13 +198,54 @@ systemd_system_status_body="$(curl -sS -H "Authorization: Bearer ${TOKEN}" "${BA
 systemd_system_status_code="$(curl -sS -o /dev/null -w "%{http_code}" -H "Authorization: Bearer ${TOKEN}" "${BASE_URL}/systemd/system/status")"
 assert_systemd_status_response "system" "$systemd_system_status_code" "$systemd_system_status_body"
 
-if user_systemd_available; then
-  echo "[smoke] checking GET /systemd/user/status"
-  systemd_user_status_body="$(curl -sS -H "Authorization: Bearer ${TOKEN}" "${BASE_URL}/systemd/user/status")"
-  systemd_user_status_code="$(curl -sS -o /dev/null -w "%{http_code}" -H "Authorization: Bearer ${TOKEN}" "${BASE_URL}/systemd/user/status")"
-  assert_systemd_status_response "user" "$systemd_user_status_code" "$systemd_user_status_body"
-else
-  echo "[smoke] skipping GET /systemd/user/status because user systemd is not reachable"
+if [[ -n "${SMOKE_USER_ACCOUNT:-}" ]]; then
+  echo "[smoke] checking GET /systemd/${SMOKE_USER_ACCOUNT}/status"
+  account_status_body="$(curl -sS -H "Authorization: Bearer ${TOKEN}" "${BASE_URL}/systemd/${SMOKE_USER_ACCOUNT}/status")"
+  account_status_code="$(curl -sS -o /dev/null -w "%{http_code}" -H "Authorization: Bearer ${TOKEN}" "${BASE_URL}/systemd/${SMOKE_USER_ACCOUNT}/status")"
+  assert_systemd_status_response "user" "$account_status_code" "$account_status_body" "$SMOKE_USER_ACCOUNT"
+  assert_contains "$account_status_body" "\"account\":\"$SMOKE_USER_ACCOUNT\"" "status omitted the account"
+fi
+
+echo "[smoke] checking control without a manage grant"
+manage_body="$(curl -fsS -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":180,"method":"tools/call","params":{"name":"manage_unit","arguments":{"scope":"system","unit":"smoke-denied.service","action":"start"}}}' \
+  "${BASE_URL}/mcp")"
+assert_contains "$manage_body" '"code":"unit_manage_denied"' "unit control did not require a manage grant"
+
+if [[ -n "${SMOKE_JOURNAL_UNIT:-}" ]]; then
+  account_uid="$(id -u "$SMOKE_USER_ACCOUNT")"
+  journal_sample="$(journalctl --no-pager -n 1000 --since '6 days ago' -o json \
+    "_SYSTEMD_OWNER_UID=$account_uid" "_SYSTEMD_USER_UNIT=$SMOKE_JOURNAL_UNIT" |
+    jq -cs --arg uid "$account_uid" --arg unit "$SMOKE_JOURNAL_UNIT" '
+      map(select(._SYSTEMD_OWNER_UID == $uid and ._SYSTEMD_USER_UNIT == $unit and
+        (.CONTAINER_ID_FULL | type == "string" and length > 0))) | last')"
+  [[ "$journal_sample" != "null" ]] || fail "no matching Podman journal record is readable by the monitoring identity"
+  sample_cursor="$(jq -er '.__CURSOR' <<<"$journal_sample")"
+  sample_seconds="$(jq -er '.__REALTIME_TIMESTAMP | tonumber / 1000000 | floor' <<<"$journal_sample")"
+  start="$(date -u -d "@$sample_seconds" +%FT%TZ)"
+  end="$(date -u -d "@$((sample_seconds + 1))" +%FT%TZ)"
+  for scope in "$SMOKE_USER_ACCOUNT" system user both; do
+    payload="$(jq -cn --arg scope "$scope" --arg unit "$SMOKE_JOURNAL_UNIT" --arg start "$start" --arg end "$end" \
+      '{jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"list_logs",arguments:{scope:$scope,unit:$unit,start_utc:$start,end_utc:$end,limit:1000}}}')"
+    body="$(curl -fsS -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' -d "$payload" "${BASE_URL}/mcp")"
+    if [[ "$scope" == "$SMOKE_USER_ACCOUNT" ]]; then
+      jq -e --arg unit "$SMOKE_JOURNAL_UNIT" --arg cursor "$sample_cursor" \
+        '.result.structuredContent.logs | all(.unit == $unit) and any(.cursor == $cursor)' \
+        <<<"$body" >/dev/null || fail "restricted log query did not return the verified Podman entry"
+    elif [[ "$scope" == both ]]; then
+      jq -e --arg cursor "$sample_cursor" '.result.structuredContent.logs | any(.cursor == $cursor)' <<<"$body" >/dev/null
+    else
+      assert_contains "$body" '"code":"unit_access_denied"' "$scope bypassed restricted journal access"
+    fi
+  done
+  recent_body="$(curl -fsS -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' \
+    -d '{"jsonrpc":"2.0","id":181,"method":"resources/read","params":{"uri":"resource://logs/recent"}}' \
+    "${BASE_URL}/mcp")"
+  jq -e --arg unit "$SMOKE_JOURNAL_UNIT" \
+    '.result.contents[0].text | fromjson | .logs | all(.unit == $unit)' <<<"$recent_body" >/dev/null \
+    || fail "recent-log resource exposed a unit without log permission"
+  echo "[smoke] restricted journal checks passed"
+  exit 0
 fi
 
 echo "[smoke] checking GET /.well-known/mcp"
@@ -281,7 +317,6 @@ for tool in list_services list_timers get_unit_status; do
 done
 
 if [[ -n "${SMOKE_USER_ACCOUNT:-}" ]]; then
-  [[ "$SMOKE_USER_ACCOUNT" =~ ^[a-zA-Z0-9._-]+\$?$ ]] || fail "invalid SMOKE_USER_ACCOUNT"
   echo "[smoke] checking the configured user manager"
   for tool in list_services list_timers; do
     selected_body="$(curl -sS -X POST \

@@ -1,4 +1,4 @@
-//! Detailed systemd service inspection MCP handler.
+//! Detailed systemd unit inspection MCP handler.
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -20,7 +20,7 @@ struct Params {
     transition_limit: Option<u32>,
 }
 
-/// Validates and handles `get_unit_status` for a concrete service manager scope.
+/// Validates and handles `get_unit_status` for a concrete systemd manager scope.
 pub async fn handle(
     state: &AppState,
     id: Option<Value>,
@@ -31,11 +31,20 @@ pub async fn handle(
         Err(_) => return json_rpc_invalid_params(id),
     };
     let unit = match normalize_unit(Some(params.unit)) {
-        Ok(Some(value)) if value.ends_with(".service") => value,
+        Ok(Some(value))
+            if value
+                .rsplit_once('.')
+                .is_some_and(|(name, suffix)| !name.is_empty() && !suffix.is_empty()) =>
+        {
+            value
+        }
         _ => {
             return app_error_to_json_rpc(
                 id,
-                AppError::bad_request("invalid_unit", "unit must be a valid .service name"),
+                AppError::bad_request(
+                    "invalid_unit",
+                    "unit must be a valid full systemd unit name",
+                ),
             );
         }
     };

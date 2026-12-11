@@ -31,10 +31,10 @@ Case 1 — network access without a valid token:
 
 Case 2 — network access with a valid token, including a malicious client or runaway agent:
 
-- A valid token permits only documented read-only monitoring operations and non-critical monitoring disclosure.
+- A valid token permits documented monitoring operations and only explicitly granted systemd unit control.
 - `GET /systemd/system/status` with valid bearer token returns `200` with `scope=system` and `status=running` when the system manager is running.
 - Repeated or expensive authenticated requests may deny service; this is an accepted risk for Case 2 only.
-- `GET /systemd/user/status` with valid bearer token returns `200` with `scope=user` and `status=running` when the user manager is running.
+- `GET /systemd/apps/status` with a valid bearer token and allowlisted account returns `200` with `scope=user`, `account=apps`, and `status=running`. Verify that a degraded manager and an unavailable query return distinct structured errors, and that the former self-user route cannot query the process session bus.
 - Systemd status endpoints with valid bearer token return `503` with structured HTTP error body when the manager status is `degraded`.
 - Bearer token validation uses HMAC-based fixed-size comparison and rejects same-length and different-length mismatches.
 - Advertised and implemented capabilities contain no persistent host- or workload-mutating operation; guessed mutation methods fail closed.
@@ -201,3 +201,9 @@ Case 2 — network access with a valid token, including a malicious client or ru
 - Query a selected account with matching and nonmatching service rows and a one-row limit. Verify that only the returned row gets property reads and that the total includes all matches.
 - For selected timers, verify that name and state filters precede property reads. For next/last sorts and overdue filtering, verify that only the required timestamps are read before pagination, missing timestamps still sort last, and output-only properties are read only for returned rows.
 - Return D-Bus `UnknownProperty` for one field and `UnknownObject` for a unit unloaded after listing. Verify that rows survive with nullable metadata and that a D-Bus `AccessDenied` reply still returns `user_scope_unavailable`.
+
+## Unit access policy
+- Absent file preserves monitoring and denies every control action. An explicit invalid, missing, or unreadable file fails startup.
+- An empty version 1 policy returns empty service and log snapshots. Verify independent unit grants, manager health grants, and exact case-sensitive names.
+- With policy enabled, approve an Audiobookshelf Podman entry using owner UID and exact user-unit metadata. Reject unauthorized records, cross-unit cursors, and system-scope matches for user-managed records.
+- Exercise all three control actions against a synthetic bus. Verify a missing grant, an alias, or an invalid action cannot enqueue a job.

@@ -13,6 +13,7 @@ pub mod http;
 pub mod logging;
 pub mod mcp;
 pub mod podman;
+pub mod policy;
 pub mod rate_limit;
 pub mod systemd_client;
 
@@ -74,8 +75,8 @@ pub fn build_app(state: AppState) -> Router {
             get(http::handlers::systemd_system_status),
         )
         .route(
-            "/systemd/user/status",
-            get(http::handlers::systemd_user_status),
+            "/systemd/{account}/status",
+            get(http::handlers::systemd_account_status),
         )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),

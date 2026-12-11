@@ -3,6 +3,7 @@
 //! Provides MCP tool catalog and dispatch for service, timer, and log monitoring.
 
 mod logs;
+mod manage;
 mod podman;
 mod services;
 mod timers;
@@ -55,7 +56,7 @@ pub struct LogsQueryParams {
 
 #[macros::mcp_tool(
     name = "get_unit_status",
-    description = "Inspect one systemd service. scope is required and accepts system, user, or a configured hosting account name."
+    description = "Inspect one systemd unit. scope is required and accepts system, user, or a configured hosting account name."
 )]
 #[derive(Debug, Deserialize, Serialize, macros::JsonSchema)]
 pub struct GetUnitStatusTool {
@@ -106,7 +107,8 @@ for all priorities, and do not send unit=\"\" for all units. \
 priority accepts journald severity thresholds 0-7 and aliases: emerg, alert, \
 crit, err, warning, notice, info, debug. Use grep for message substring or \
 regex-lite matching. start_utc is required unless since_last_start=true; \
-when since_last_start=true, omit start_utc and provide exactly one unit."
+when since_last_start=true, omit start_utc and provide exactly one unit. \
+When a policy is configured, results are scoped to units with logs permission."
 )]
 #[derive(Debug, Deserialize, Serialize, macros::JsonSchema)]
 pub struct ListLogsTool {
@@ -157,6 +159,7 @@ pub fn build_tools_list() -> Vec<Tool> {
         ListTimersTool::tool(),
         ListLogsTool::tool(),
         GetUnitStatusTool::tool(),
+        manage::ManageUnitTool::tool(),
         GetContainerStatusTool::tool(),
         GetPodStatusTool::tool(),
     ]
@@ -182,6 +185,7 @@ pub async fn handle_tools_call(
 
     match tool_call.name.as_str() {
         "list_services" => services::handle_list_services(state, id, tool_call.arguments).await,
+        "manage_unit" => manage::handle(state, id, tool_call.arguments).await,
         "get_unit_status" => unit_status::handle(state, id, tool_call.arguments).await,
         "get_container_status" => podman::handle_container(state, id, tool_call.arguments).await,
         "get_pod_status" => podman::handle_pod(state, id, tool_call.arguments).await,

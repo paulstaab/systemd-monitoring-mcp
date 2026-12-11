@@ -3,6 +3,7 @@ use std::{collections::HashSet, env, net::SocketAddr};
 use thiserror::Error;
 
 use crate::domain::utils::is_hosting_account_name;
+
 use crate::rate_limit::{
     DEFAULT_BURST, DEFAULT_REQUESTS_PER_SECOND, MAX_BURST, MAX_REQUESTS_PER_SECOND, RateLimitPolicy,
 };
@@ -69,7 +70,7 @@ impl Config {
     /// Builds validated runtime config from environment variables.
     ///
     /// Applies defaults for optional bind and rate-limit settings, and validates
-    /// token length plus all numeric bounds.
+    /// token length and numeric bounds.
     pub fn from_env() -> Result<Self, ConfigError> {
         Self::parse(RawConfig::from_env())
     }

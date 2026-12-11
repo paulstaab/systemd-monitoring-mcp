@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::domain::responses::{generated_at_utc_string, tool_success_response};
 use crate::domain::utils::{
-    DEFAULT_LOG_LIMIT, MAX_LOG_LIMIT, normalize_priority, normalize_scope, normalize_unit,
-    parse_utc,
+    DEFAULT_LOG_LIMIT, MAX_LOG_LIMIT, monitoring_scope, normalize_priority, normalize_scope,
+    normalize_unit, parse_utc,
 };
 use crate::mcp::rpc::{app_error_to_json_rpc, json_rpc_invalid_params};
 use crate::{
@@ -230,6 +230,14 @@ fn group_entries(
         .collect()
 }
 
+/// Preserves built-in log scopes and accepts exact configured-account selectors for authorization.
+fn log_scope(scope: Option<String>) -> Result<(UnitScope, Option<String>), AppError> {
+    match normalize_scope(scope.clone()) {
+        Ok(scope) => Ok((scope, None)),
+        Err(_) => monitoring_scope(scope),
+    }
+}
+
 /// Validates and normalizes `list_logs` query parameters into an execution query.
 ///
 /// Enforces required time range, UTC semantics, time-window bounds, limit caps,
@@ -300,8 +308,10 @@ pub fn build_log_query(params: LogsQueryParams) -> Result<LogQuery, AppError> {
         .flatten()
         .collect::<Vec<_>>();
 
+    let (scope, account) = log_scope(params.scope)?;
     Ok(LogQuery {
-        scope: normalize_scope(params.scope)?,
+        scope,
+        account,
         priority: normalize_priority(params.priority)?,
         unit: normalize_unit(params.unit)?,
         exclude_units,
@@ -344,7 +354,7 @@ fn normalize_logs_query(
 
 /// Handles `list_logs` tool execution.
 ///
-/// Parses and validates tool arguments, executes journald query via the provider,
+/// Parses and validates tool arguments, executes an authorized journal query via the provider,
 /// and returns either detailed entries or summary triage output.
 pub async fn handle_list_logs(
     state: &AppState,
@@ -379,25 +389,28 @@ pub async fn handle_list_logs(
                 );
             }
         };
-        let scope = match normalize_scope(
+        let (scope, account) = match log_scope(
             arguments
                 .get("scope")
                 .and_then(Value::as_str)
                 .map(str::to_string),
         ) {
-            Ok(UnitScope::System) => UnitScope::System,
-            Ok(UnitScope::User) => UnitScope::User,
+            Ok(selection @ (UnitScope::System | UnitScope::User, _)) => selection,
             _ => {
                 return app_error_to_json_rpc(
                     id,
                     AppError::bad_request(
                         "invalid_scope",
-                        "since_last_start requires one unit and system or user scope",
+                        "since_last_start requires one unit and one concrete manager scope",
                     ),
                 );
             }
         };
-        match state.unit_provider.unit_main_start(&unit, scope).await {
+        match state
+            .unit_provider
+            .log_unit_main_start(&unit, scope, account.as_deref())
+            .await
+        {
             Ok(Some(start)) => {
                 arguments.insert(
                     "start_utc".to_string(),
