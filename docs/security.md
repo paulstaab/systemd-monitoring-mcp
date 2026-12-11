@@ -26,7 +26,7 @@ work but cannot prevent connection, bandwidth, request-body, or reverse-proxy ex
 This actor possesses a valid `MCP_API_TOKEN`. It includes a malicious authorized client, a compromised
 client, or a runaway agent using legitimately configured credentials.
 
-This actor may invoke every documented read-only monitoring capability and therefore may obtain the
+This actor may invoke monitoring capabilities allowed by policy and may obtain the
 non-critical monitoring information explicitly documented in `docs/requirements.md`.
 
 This actor must not be able to:
@@ -57,7 +57,7 @@ treat authorized log access as sensitive.
 - `GET /health` is public and returns only `{"status":"ok"}`.
 - `GET /.well-known/mcp` is public and returns package name, package version, and `/mcp` path.
 - `/mcp` and both systemd status endpoints require a valid bearer token.
-- Authenticated MCP methods expose only the read-only monitoring capabilities in the requirements.
+- Authenticated MCP methods expose monitoring and explicitly granted systemd unit start, stop, and restart. Without a policy file, control is denied. Systemd jobs can activate dependencies and execute the target unit’s configured behavior.
 
 Public endpoints and network behavior reveal service existence, reachability, timing, response size,
 package identity, and version. These are accepted non-critical disclosures. Binding to loopback or a
@@ -71,7 +71,7 @@ private interface and applying firewall rules reduces even this observable surfa
   whenever traffic crosses an untrusted network; otherwise the bearer token can be captured and
   replayed.
 - A valid token identifies an authorized connection, not a trustworthy agent. Authorization therefore
-  does not relax read-only, validation, minimization, or redaction controls.
+  does not relax policy, validation, minimization, or redaction controls.
 - The process should run as a dedicated, least-privileged account with only the D-Bus, journal, and
   Podman access required for monitoring.
 - One in-process token bucket covers every client and route, defaults to 10 requests per second with a
@@ -90,7 +90,7 @@ private interface and applying firewall rules reduces even this observable surfa
 - **Resource exhaustion:** any client may consume the shared admission budget; admitted authenticated
   work can remain expensive, while network-level exhaustion occurs outside the bucket.
 
-Controls include a read-only capability allowlist, strict validation, no shell execution, projected
+Controls include an exact capability allowlist, strict validation, no shell execution, projected
 responses, secret-field omission and redaction, opaque errors, HMAC-based token comparison, bounded
 provider work, global token-bucket admission, least privilege, TLS, and network access controls.
 

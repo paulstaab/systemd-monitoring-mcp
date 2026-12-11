@@ -31,10 +31,10 @@ Case 1 — network access without a valid token:
 
 Case 2 — network access with a valid token, including a malicious client or runaway agent:
 
-- A valid token permits only documented read-only monitoring operations and non-critical monitoring disclosure.
+- A valid token permits documented monitoring operations and only explicitly granted systemd unit control.
 - `GET /systemd/system/status` with valid bearer token returns `200` with `scope=system` and `status=running` when the system manager is running.
 - Repeated or expensive authenticated requests may deny service; this is an accepted risk for Case 2 only.
-- `GET /systemd/user/status` with valid bearer token returns `200` with `scope=user` and `status=running` when the user manager is running.
+- `GET /systemd/apps/status` with a valid bearer token and allowlisted account returns `200` with `scope=user`, `account=apps`, and `status=running`. Verify that a degraded manager and an unavailable query return distinct structured errors, and that the former self-user route cannot query the process session bus.
 - Systemd status endpoints with valid bearer token return `503` with structured HTTP error body when the manager status is `degraded`.
 - Bearer token validation uses HMAC-based fixed-size comparison and rejects same-length and different-length mismatches.
 - Advertised and implemented capabilities contain no persistent host- or workload-mutating operation; guessed mutation methods fail closed.
@@ -107,7 +107,7 @@ Case 2 — network access with a valid token, including a malicious client or ru
 - `list_logs` with disallowed unit characters (for example `/`) returns JSON-RPC error `-32602` with stable error code `invalid_unit`.
 - `list_logs` defaults to `scope=system` when `scope` is omitted.
 - `list_logs` with `scope=user` returns user-unit journal entries.
-- `list_logs` with `scope=both` returns combined system and user-unit journal entries.
+- `list_logs` with `scope=all` returns authorized system and named-account journal entries with a policy and fails without one.
 - `list_logs` with unsupported `scope` value returns JSON-RPC error `-32602` with stable error code `invalid_scope`.
 - `list_logs` with `exclude_units=["sshd.service"]` excludes matching unit entries.
 - `list_logs` with invalid `exclude_units` entry characters returns JSON-RPC error `-32602` with stable error code `invalid_unit`.
@@ -194,10 +194,19 @@ Case 2 — network access with a valid token, including a malicious client or ru
 
 - Query services, timers, and unit status for each of two configured accounts with the same unit names. Verify that each call uses the selected account and labels its records, including summary records.
 - Use the reserved user and system scopes. Verify that existing manager routing and result shapes are preserved.
-- For each systemd tool, verify that omitted scopes, case or whitespace variants of `both`, padded account names, numeric UIDs, and D-Bus addresses return `invalid_scope`. Verify that case and whitespace variants of the built-in system and user scopes retain their routing and that valid account names are matched exactly.
+- For each systemd tool, verify that omitted scopes, case or whitespace variants of `all`, padded account names, numeric UIDs, and D-Bus addresses return `invalid_scope`. Verify that case and whitespace variants of the built-in system and user scopes retain their routing and that valid account names are matched exactly.
 - Compare complete errors from an unconfigured account, failed account lookup, failed socket connection, and D-Bus authorization failure. Check that the unconfigured account never reaches lookup or connection.
 - Check that the selected-account status performs live reads, leaves transition history empty, and distinguishes a missing unit on an available manager from an unavailable manager.
 
 - Query a selected account with matching and nonmatching service rows and a one-row limit. Verify that only the returned row gets property reads and that the total includes all matches.
 - For selected timers, verify that name and state filters precede property reads. For next/last sorts and overdue filtering, verify that only the required timestamps are read before pagination, missing timestamps still sort last, and output-only properties are read only for returned rows.
 - Return D-Bus `UnknownProperty` for one field and `UnknownObject` for a unit unloaded after listing. Verify that rows survive with nullable metadata and that a D-Bus `AccessDenied` reply still returns `user_scope_unavailable`.
+
+## Unit access policy
+- Absent file permits only system and process-user monitoring and denies every control action. An explicit invalid, missing, or unreadable file fails startup.
+- An empty version 1 policy returns empty service and log snapshots. Verify independent unit grants, manager health grants, and exact case-sensitive names.
+- With policy enabled, approve an Audiobookshelf Podman entry using owner UID and exact user-unit metadata. Reject unauthorized records, cross-unit cursors, and system-scope matches for user-managed records.
+- Exercise all three control actions against a synthetic bus. Verify a missing grant, an alias, or an invalid action cannot enqueue a job.
+
+- For a permitted unit, omit unreadable dependencies from both failure classification and output. A readable dependency that is genuinely missing still appears as a failure.
+- With a policy, query a named account without a unit and verify only its log-granted units contribute to results. Reject named and aggregate log scopes without a policy.

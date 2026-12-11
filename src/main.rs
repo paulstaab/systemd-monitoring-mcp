@@ -4,6 +4,7 @@ use systemd_monitoring_mcp::{
     AppState, build_app,
     config::Config,
     logging,
+    policy::Policy,
     systemd_client::{DbusSystemdClient, ensure_systemd_available},
 };
 use tracing::info;
@@ -16,6 +17,7 @@ use tracing::info;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     logging::init_logging();
 
+    let policy = load_policy_argument()?;
     let config = Config::from_env()?;
     ensure_systemd_available().await?;
 
@@ -23,7 +25,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rate_limit_policy = config.rate_limit_policy();
     let state = AppState::new_with_rate_limit(
         config.api_token,
-        Arc::new(DbusSystemdClient::with_user_accounts(config.user_accounts)),
+        Arc::new(DbusSystemdClient::new().with_policy(policy)),
         rate_limit_policy,
     );
     let app = build_app(state);
@@ -39,4 +41,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     axum::serve(listener, app.into_make_service()).await?;
     Ok(())
+}
+
+/// Loads an optional startup policy. Explicit paths and malformed arguments fail closed.
+fn load_policy_argument() -> Result<Option<Policy>, Box<dyn std::error::Error>> {
+    let mut args = std::env::args_os().skip(1);
+    match (args.next(), args.next(), args.next()) {
+        (None, None, None) => Ok(None),
+        (Some(flag), Some(path), None) if flag == "--policy-file" => {
+            Policy::load(std::path::Path::new(&path)).map(Some)
+        }
+        _ => Err("usage: systemd-monitoring-mcp [--policy-file PATH]".into()),
+    }
 }

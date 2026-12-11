@@ -5,7 +5,7 @@
 use axum::{
     Json,
     body::Bytes,
-    extract::State,
+    extract::{Path, State},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -34,6 +34,8 @@ pub struct DiscoveryResponse {
 pub struct SystemdStatusResponse {
     pub scope: &'static str,
     pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 /// Lightweight health handler for infrastructure liveness checks.
@@ -58,51 +60,68 @@ pub async fn discovery() -> Json<DiscoveryResponse> {
 /// other non-running state return `503` with structured HTTP error details so
 /// monitors can fail closed while still showing the observed manager state.
 pub async fn systemd_system_status(State(state): State<AppState>) -> Response {
-    systemd_status(&state, UnitScope::System).await
+    match state.unit_provider.system_state(UnitScope::System).await {
+        Ok(status) => systemd_status("system", None, status),
+        Err(err) => err.into_response(),
+    }
 }
 
-/// Reports the user systemd manager state for uptime-style checks.
-///
-/// Returns the same response contract as the system-scope endpoint but queries
-/// the user manager via the session D-Bus connection. A missing user session is
-/// treated as an internal dependency failure by the provider.
-pub async fn systemd_user_status(State(state): State<AppState>) -> Response {
-    systemd_status(&state, UnitScope::User).await
+/// Probes an explicitly selected user manager through the allowlisted session bus.
+/// Query failures have a distinct code from observed unhealthy manager states.
+pub async fn systemd_account_status(
+    State(state): State<AppState>,
+    Path(account): Path<String>,
+) -> Response {
+    if !crate::domain::utils::is_hosting_account_name(&account) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                code: "systemd_probe_not_found".into(),
+                message: "No named manager probe for this path".into(),
+                details: json!({}),
+            }),
+        )
+            .into_response();
+    }
+    match state.unit_provider.account_system_state(&account).await {
+        Ok(status) => systemd_status("user", Some(account), status),
+        Err(err @ crate::errors::AppError::Forbidden { .. }) => err.into_response(),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorResponse {
+                code: "systemd_query_unavailable".into(),
+                message: "systemd manager state could not be queried".into(),
+                details: json!({}),
+            }),
+        )
+            .into_response(),
+    }
 }
 
-/// Builds the shared systemd status response for one concrete manager scope.
-///
-/// `running` maps to a successful JSON body containing `scope` and `status`.
-/// Any other value, especially `degraded`, maps to HTTP `503` using the
-/// repository-wide structured error response shape with the manager state in
-/// `details`.
-async fn systemd_status(state: &AppState, scope: UnitScope) -> Response {
-    let scope_name = scope.as_str();
-    let status = match state.unit_provider.system_state(scope).await {
-        Ok(status) => status,
-        Err(err) => return err.into_response(),
-    };
-
+/// Formats an observed manager state. Only `running` yields HTTP 200.
+fn systemd_status(scope_name: &'static str, account: Option<String>, status: String) -> Response {
     if status == "running" {
         return (
             StatusCode::OK,
             Json(SystemdStatusResponse {
                 scope: scope_name,
                 status,
+                account,
             }),
         )
             .into_response();
     }
 
+    let mut details = json!({"scope": scope_name, "status": status});
+    if let Some(account) = account {
+        details["account"] = json!(account);
+    }
     (
         StatusCode::SERVICE_UNAVAILABLE,
         Json(ErrorResponse {
             code: "systemd_not_running".to_string(),
             message: "systemd manager is not running".to_string(),
-            details: json!({
-                "scope": scope_name,
-                "status": status,
-            }),
+            details,
         }),
     )
         .into_response()

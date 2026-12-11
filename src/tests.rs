@@ -200,7 +200,7 @@ impl UnitProvider for MockProvider {
     async fn system_state(&self, scope: UnitScope) -> Result<String, crate::errors::AppError> {
         match scope {
             UnitScope::System | UnitScope::User => Ok("running".to_string()),
-            UnitScope::Both => Err(crate::errors::AppError::internal(
+            UnitScope::All => Err(crate::errors::AppError::internal(
                 "system_state requires a concrete scope",
             )),
         }
@@ -213,7 +213,7 @@ impl UnitProvider for MockProvider {
         Ok(match scope {
             UnitScope::System => system_services(),
             UnitScope::User => user_services(),
-            UnitScope::Both => {
+            UnitScope::All => {
                 let mut rows = system_services();
                 rows.extend(user_services());
                 rows
@@ -228,7 +228,7 @@ impl UnitProvider for MockProvider {
         let mut entries = match query.scope {
             UnitScope::System => system_logs(),
             UnitScope::User => user_logs(),
-            UnitScope::Both => {
+            UnitScope::All => {
                 let mut rows = system_logs();
                 rows.extend(user_logs());
                 rows
@@ -275,7 +275,7 @@ impl UnitProvider for MockProvider {
         Ok(match scope {
             UnitScope::System => system_timers(),
             UnitScope::User => user_timers(),
-            UnitScope::Both => {
+            UnitScope::All => {
                 let mut rows = system_timers();
                 rows.extend(user_timers());
                 rows
@@ -289,7 +289,7 @@ impl UnitProvider for DegradedProvider {
     async fn system_state(&self, scope: UnitScope) -> Result<String, crate::errors::AppError> {
         match scope {
             UnitScope::System | UnitScope::User => Ok("degraded".to_string()),
-            UnitScope::Both => Err(crate::errors::AppError::internal(
+            UnitScope::All => Err(crate::errors::AppError::internal(
                 "system_state requires a concrete scope",
             )),
         }
@@ -323,10 +323,19 @@ impl UnitProvider for DegradedProvider {
 
 #[async_trait::async_trait]
 impl UnitProvider for SelectedAccountProvider {
+    /// Returns a mock observed manager state only for the configured fixture account.
+    async fn account_system_state(&self, account: &str) -> Result<String, crate::errors::AppError> {
+        match account {
+            "apps" => Ok("running".into()),
+            "degraded" => Ok("degraded".into()),
+            _ => Err(crate::errors::AppError::internal("mock query unavailable")),
+        }
+    }
+
     async fn system_state(&self, scope: UnitScope) -> Result<String, crate::errors::AppError> {
         match scope {
             UnitScope::System | UnitScope::User => Ok("running".to_string()),
-            UnitScope::Both => Err(crate::errors::AppError::internal(
+            UnitScope::All => Err(crate::errors::AppError::internal(
                 "system_state requires a concrete scope",
             )),
         }
@@ -354,7 +363,7 @@ impl UnitProvider for SelectedAccountProvider {
         Ok(match scope {
             UnitScope::System => vec![row("system")],
             UnitScope::User => vec![row("user")],
-            UnitScope::Both => vec![row("system"), row("user")],
+            UnitScope::All => vec![row("system"), row("user")],
         })
     }
 
@@ -391,7 +400,7 @@ impl UnitProvider for SelectedAccountProvider {
         Ok(match scope {
             UnitScope::System => vec![row("system")],
             UnitScope::User => vec![row("user")],
-            UnitScope::Both => vec![row("system"), row("user")],
+            UnitScope::All => vec![row("system"), row("user")],
         })
     }
 
@@ -518,11 +527,11 @@ async fn systemd_system_status_running_is_successful_with_token() {
 }
 
 #[tokio::test]
-async fn systemd_user_status_running_is_successful_with_token() {
-    let response = app()
+async fn systemd_account_status_running_is_successful_with_token() {
+    let response = app_with_provider(Arc::new(SelectedAccountProvider))
         .oneshot(
             Request::builder()
-                .uri("/systemd/user/status")
+                .uri("/systemd/apps/status")
                 .method("GET")
                 .header(header::AUTHORIZATION, "Bearer token-1234567890ab")
                 .body(Body::empty())
@@ -541,6 +550,40 @@ async fn systemd_user_status_running_is_successful_with_token() {
     let body_json: serde_json::Value = serde_json::from_slice(&body).expect("valid json response");
     assert_eq!(body_json["scope"], "user");
     assert_eq!(body_json["status"], "running");
+    assert_eq!(body_json["account"], "apps");
+}
+
+/// Distinguishes observed unhealthy state, lookup failure and the retired self-user route.
+#[tokio::test]
+async fn named_probe_distinguishes_manager_state_from_query_failure() {
+    for (account, status, code) in [
+        (
+            "degraded",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "systemd_not_running",
+        ),
+        (
+            "unconfigured",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "systemd_query_unavailable",
+        ),
+        ("user", StatusCode::NOT_FOUND, "systemd_probe_not_found"),
+    ] {
+        let response = app_with_provider(Arc::new(SelectedAccountProvider))
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/systemd/{account}/status"))
+                    .header(header::AUTHORIZATION, "Bearer token-1234567890ab")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["code"], code);
+    }
 }
 
 #[tokio::test]
@@ -2044,7 +2087,7 @@ async fn mcp_tools_call_list_logs_since_last_start_rejects_invalid_scope() {
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::AUTHORIZATION, "Bearer token-1234567890ab")
                 .body(Body::from(
-                    r#"{"jsonrpc":"2.0","id":399,"method":"tools/call","params":{"name":"list_logs","arguments":{"scope":"global","unit":"a.service","since_last_start":true,"end_utc":"2026-02-27T01:00:00Z"}}}"#,
+                    r#"{"jsonrpc":"2.0","id":399,"method":"tools/call","params":{"name":"list_logs","arguments":{"scope":"unix:path=/unexpected","unit":"a.service","since_last_start":true,"end_utc":"2026-02-27T01:00:00Z"}}}"#,
                 ))
                 .expect("request build"),
         )
@@ -2315,8 +2358,8 @@ async fn systemd_tools_resolve_explicit_scopes() {
         for arguments in [
             json!({"unit": "shared.service"}),
             json!({"unit": "shared.service", "scope": "both"}),
-            json!({"unit": "shared.service", "scope": "Both"}),
-            json!({"unit": "shared.service", "scope": " both "}),
+            json!({"unit": "shared.service", "scope": "All"}),
+            json!({"unit": "shared.service",  "scope": " all "}),
             json!({"unit": "shared.service", "scope": "apps "}),
             json!({"unit": "shared.service", "scope": "1000"}),
             json!({"unit": "shared.service", "scope": "unix:path=/run/user/1000/bus"}),
@@ -2400,5 +2443,177 @@ async fn explicit_user_scope_unavailable_has_one_public_error() {
                 }
             })
         );
+    }
+}
+
+/// Checks that real provider authorization runs before any journal or startup lookup.
+#[tokio::test]
+async fn restricted_journal_rejects_unapproved_queries_before_provider_io() {
+    use crate::systemd_client::DbusSystemdClient;
+    use serde_json::json;
+
+    let policy = crate::policy::Policy::parse(br#"{"version":1,"users":{"apps":{"units":{"approved.service":["logs"],"readonly.service":["read"]}},"media":{}}}"#).unwrap();
+    let provider = DbusSystemdClient::new().with_policy(Some(policy));
+    let app = app_with_provider(Arc::new(provider));
+
+    for (scope, unit) in [
+        ("system", Some("approved.service")),
+        ("user", Some("approved.service")),
+        ("all", Some("unapproved.service")),
+        ("apps", Some("readonly.service")),
+        ("apps", Some("Approved.service")),
+        ("apps", Some("dependency.service")),
+        ("media", Some("approved.service")),
+        ("other", Some("approved.service")),
+    ] {
+        let response = call_monitoring_tool(
+            &app,
+            "list_logs",
+            json!({
+                "scope": scope, "unit": unit, "start_utc": "2026-02-27T00:00:00Z",
+                "end_utc": "2026-02-27T01:00:00Z", "summary": true, "cursor": "untrusted-cursor"
+            }),
+        )
+        .await;
+        assert_eq!(
+            response["error"]["data"]["code"], "unit_access_denied",
+            "{scope}/{unit:?}"
+        );
+    }
+    let response = call_monitoring_tool(
+        &app,
+        "list_logs",
+        json!({
+            "scope": "apps", "unit": "dependency.service", "since_last_start": true,
+            "end_utc": "2026-02-27T01:00:00Z"
+        }),
+    )
+    .await;
+    assert_eq!(response["error"]["data"]["code"], "unit_access_denied");
+    let response = call_monitoring_tool(
+        &app,
+        "get_unit_status",
+        json!({
+            "scope": "apps", "unit": "dependency.service"
+        }),
+    )
+    .await;
+    assert_eq!(response["error"]["data"]["code"], "unit_access_denied");
+}
+
+/// Keeps the recent-log resource available with an empty result under a deny-all policy.
+#[tokio::test]
+async fn policy_without_log_grants_returns_empty_recent_resource() {
+    use crate::systemd_client::DbusSystemdClient;
+    use serde_json::json;
+
+    let app = app_with_provider(Arc::new(DbusSystemdClient::new().with_policy(Some(
+        crate::policy::Policy::parse(br#"{"version":1}"#).unwrap(),
+    ))));
+    for (method, params) in [
+        ("resources/list", json!({})),
+        ("resources/read", json!({"uri":"resource://logs/recent"})),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/mcp")
+                    .method("POST")
+                    .header(header::AUTHORIZATION, "Bearer token-1234567890ab")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        if method == "resources/list" {
+            let resources = reply["result"]["resources"].as_array().unwrap();
+            assert!(
+                resources
+                    .iter()
+                    .any(|resource| resource["uri"] == "resource://logs/recent")
+            );
+        } else {
+            let content = reply["result"]["contents"][0]["text"].as_str().unwrap();
+            let content: serde_json::Value = serde_json::from_str(content).unwrap();
+            assert_eq!(content["logs"], json!([]));
+        }
+    }
+}
+
+/// Checks that real provider authorization rejects control without an exact explicit grant.
+#[tokio::test]
+async fn control_requires_an_explicit_manage_permission() {
+    use crate::{policy::Policy, systemd_client::DbusSystemdClient};
+    use serde_json::json;
+    let policy = Policy::parse(br#"{"version":1,"system":{"units":{"read.service":["read","logs"]}},"users":{"apps":{"units":{"managed.service":["manage"]}}}}"#).unwrap();
+    let legacy = app_with_provider(Arc::new(DbusSystemdClient::new()));
+    let restricted =
+        app_with_provider(Arc::new(DbusSystemdClient::new().with_policy(Some(policy))));
+    for (app, scope, unit) in [
+        (&legacy, "system", "read.service"),
+        (&restricted, "system", "read.service"),
+        (&restricted, "system", "managed.service"),
+        (&restricted, "user", "managed.service"),
+        (&restricted, "apps", "Managed.service"),
+    ] {
+        let reply = call_monitoring_tool(
+            app,
+            "manage_unit",
+            json!({"scope": scope, "unit": unit, "action":"restart"}),
+        )
+        .await;
+        assert_eq!(reply["error"]["data"]["code"], "unit_manage_denied");
+    }
+    let reply = call_monitoring_tool(
+        &restricted,
+        "manage_unit",
+        json!({"scope":"apps","unit":"managed.service","action":"enable"}),
+    )
+    .await;
+    assert_eq!(reply["error"]["data"]["code"], "invalid_action");
+    let reply = call_monitoring_tool(
+        &restricted,
+        "get_unit_status",
+        json!({"scope":"apps","unit":"managed.service"}),
+    )
+    .await;
+    assert_eq!(reply["error"]["data"]["code"], "unit_access_denied");
+}
+
+/// Aggregate and named log scopes require a policy, and the old spelling is rejected.
+#[tokio::test]
+async fn log_scope_all_requires_policy_and_replaces_both() {
+    use crate::{policy::Policy, systemd_client::DbusSystemdClient};
+    use serde_json::json;
+    let legacy = app_with_provider(Arc::new(DbusSystemdClient::new()));
+    let policy = Policy::parse(br#"{"version":1,"users":{"apps":{}}}"#).unwrap();
+    let configured =
+        app_with_provider(Arc::new(DbusSystemdClient::new().with_policy(Some(policy))));
+    for (app, scope, permitted) in [
+        (&legacy, "all", false),
+        (&legacy, "apps", false),
+        (&configured, "both", false),
+        (&configured, " AlL ", true),
+        (&configured, "apps", true),
+    ] {
+        let reply = call_monitoring_tool(
+            app,
+            "list_logs",
+            json!({
+                "scope":scope, "start_utc":"2026-02-27T00:00:00Z", "end_utc":"2026-02-27T01:00:00Z"
+            }),
+        )
+        .await;
+        if permitted {
+            assert_eq!(reply["result"]["structuredContent"]["logs"], json!([]));
+        } else {
+            assert_eq!(reply["error"]["data"]["code"], "invalid_scope");
+        }
     }
 }

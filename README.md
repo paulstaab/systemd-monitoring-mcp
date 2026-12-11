@@ -19,7 +19,7 @@ MCP server for monitoring a Linux server over JSON-RPC.
 - `get_unit_status` inspects one service with required `scope` and `unit`.
 - `list_logs`: lists journald logs with required `start_utc`/`end_utc` and optional `scope`, `priority`, `unit`, `exclude_units`, `grep`, `order`, `limit`, `allow_large_window`, and `summary`.
 
-For `list_services`, `list_timers`, and `get_unit_status`, use `scope: "system"` for the system manager, `scope: "user"` for the server process’s session bus, or a configured account name such as `scope: "apps"`. These tools require a scope and reject `both`. `list_logs` supports `system|user|both` and defaults to `system`.
+For `list_services`, `list_timers`, and `get_unit_status`, use `scope: "system"` for the system manager, `scope: "user"` for the server process’s session bus, or a configured account name such as `scope: "apps"`. These tools require a scope and reject `all`. `list_logs` supports `system or user without a policy, and system, configured accounts, or all with a policy` and defaults to `system`.
 
 ## Configuration
 
@@ -28,20 +28,17 @@ that takes care of TLS termination and restricts network access.
 
 **DO NOT EXPOSE THIS TO THE INTERNET!**
 
-See [Security and Threat Model](docs/security.md) for the authenticated-client and runaway-agent
-threat boundary, attack scenarios, controls, and residual risks. The server permits read-only,
-non-secret monitoring disclosure and accepts denial-of-service risk only from token-holding clients,
-but it must not permit persistent host/workload modification or intentional secret disclosure. Because
-it uses plain HTTP and a static bearer token, use TLS and network access controls whenever traffic crosses an untrusted network.
+The server exposes non-secret monitoring data and policy-authorized unit control. The control API
+queues systemd jobs. Units can run their own workload actions when those jobs execute. Use TLS and
+network access controls whenever traffic crosses an untrusted network. [Security and threat model](docs/security.md)
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
 | `MCP_API_TOKEN` | **yes** | — | Static API token (minimum 16 characters). |
-| `MCP_USER_ACCOUNTS` | no | empty | Comma-separated local hosting account names, for example `apps,media`. |
 | `BIND_ADDR` | no | `127.0.0.1` | Bind address. |
 | `BIND_PORT` | no | `8080` | Bind port. |
 
-For the `apps` user manager, set `MCP_USER_ACCOUNTS=apps` in the server environment and call the systemd tools with `"scope": "apps"`. See the [user-manager deployment guide](docs/user-manager-monitoring.md) for the exact D-Bus policy.
+Named user managers require an entry in the JSON policy. Without a policy file, monitoring supports the system and process-user scopes. [User-manager deployment guide](docs/user-manager-monitoring.md)
 
 ## Run
 
@@ -116,7 +113,7 @@ curl -s \
 curl -s \
 	-H "Content-Type: application/json" \
 	-H "Authorization: Bearer $MCP_API_TOKEN" \
-	-d '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_logs","arguments":{"scope":"both","priority":"err","unit":"sshd_service","exclude_units":["cron.service"],"grep":"/timeout|failed/","order":"desc","start_utc":"2026-02-27T00:00:00Z","end_utc":"2026-02-27T01:00:00Z","limit":200}}}' \
+	-d '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_logs","arguments":{"scope":"all","priority":"err","unit":"sshd_service","exclude_units":["cron.service"],"grep":"/timeout|failed/","order":"desc","start_utc":"2026-02-27T00:00:00Z","end_utc":"2026-02-27T01:00:00Z","limit":200}}}' \
 	http://127.0.0.1:8080/mcp
 ```
 
@@ -155,7 +152,7 @@ curl -s \
 curl -s \
 	-H "Content-Type: application/json" \
 	-H "Authorization: Bearer $MCP_API_TOKEN" \
-	-d '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"list_logs","arguments":{"scope":"both","start_utc":"2026-02-27T00:00:00Z","end_utc":"2026-02-27T01:00:00Z","summary":true}}}' \
+	-d '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"list_logs","arguments":{"scope":"all","start_utc":"2026-02-27T00:00:00Z","end_utc":"2026-02-27T01:00:00Z","summary":true}}}' \
 	http://127.0.0.1:8080/mcp
 ```
 
@@ -165,7 +162,7 @@ curl -s \
 curl -s \
 	-H "Content-Type: application/json" \
 	-H "Authorization: Bearer $MCP_API_TOKEN" \
-	-d '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"list_services","arguments":{"scope":"both"}}}' \
+	-d '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"list_services","arguments":{"scope":"all"}}}' \
 	http://127.0.0.1:8080/mcp
 ```
 
@@ -195,4 +192,4 @@ cargo test
 
 - `list_logs` requires UTC RFC3339 timestamps with `Z` suffix for `start_utc` and `end_utc`.
 - Time windows over 7 days require `allow_large_window=true`.
-- Timer and service tooling are read-only and do not mutate systemd state.
+- `manage_unit` supports start, stop, and restart only with an explicit policy grant. Launch with `--policy-file PATH` to configure per-manager and per-unit grants. [Policy example and deployment guide](docs/user-manager-monitoring.md#optional-access-policy)

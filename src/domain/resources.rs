@@ -28,7 +28,7 @@ struct ResourceReadParams {
 
 /// Builds the MCP resource catalog exposed by `resources/list`.
 ///
-/// URIs are intentionally fixed and requirement-driven to keep clients stable.
+/// Each reader applies policy to the data behind its fixed URI.
 pub fn build_resources_list() -> Vec<Resource> {
     vec![
         Resource {
@@ -114,6 +114,7 @@ pub async fn handle_resources_read(
             let start_utc = end_utc - Duration::hours(1);
             let query = LogQuery {
                 scope: UnitScope::System,
+                account: None,
                 priority: None,
                 unit: None,
                 exclude_units: vec![],
@@ -125,7 +126,7 @@ pub async fn handle_resources_read(
                 cursor: None,
             };
 
-            match state.unit_provider.list_journal_logs(&query).await {
+            match state.unit_provider.recent_journal_logs(&query).await {
                 Ok(log_result) => {
                     let structured_content = json!({ "logs": log_result.entries });
                     json_text_resource_response(id, LOGS_RESOURCE_URI, structured_content)

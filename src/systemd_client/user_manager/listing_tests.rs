@@ -57,11 +57,67 @@ async fn fake_manager(
             let header = message.header();
             match header.member().unwrap().as_str() {
                 "ListUnits" => server.reply(&header, &records).await.unwrap(),
+                "GetUnit" => {
+                    let body = message.body();
+                    let (requested,): (&str,) = body.deserialize().unwrap();
+                    match requested {
+                        "primary.service" => {
+                            let path = OwnedObjectPath::try_from(format!("{MANAGER_PATH}/unit/0"))
+                                .unwrap();
+                            server.reply(&header, &path).await.unwrap();
+                        }
+                        "missing.service" => {
+                            server
+                                .reply_error(
+                                    &header,
+                                    "org.freedesktop.systemd1.NoSuchUnit",
+                                    &"fixture",
+                                )
+                                .await
+                                .unwrap();
+                        }
+                        other => panic!("unexpected dependency lookup for {other}"),
+                    }
+                }
+                "LoadUnit" => {
+                    assert_eq!(header.interface().unwrap().as_str(), MANAGER);
+                    assert_eq!(header.path().unwrap().as_str(), MANAGER_PATH);
+                    let body = message.body();
+                    let (requested,): (&str,) = body.deserialize().unwrap();
+                    assert!(matches!(requested, "approved.service" | "alias.service"));
+                    let path = OwnedObjectPath::try_from(format!("{MANAGER_PATH}/unit/0")).unwrap();
+                    server.reply(&header, &path).await.unwrap();
+                }
+                method @ ("Start" | "Stop" | "Restart") => {
+                    assert_eq!(header.interface().unwrap().as_str(), UNIT);
+                    let path = header.path().unwrap().as_str();
+                    let (name, _, _) = &schedules[path];
+                    let body = message.body();
+                    let (mode,): (&str,) = body.deserialize().unwrap();
+                    assert_eq!(mode, "fail");
+                    recorded.lock().unwrap().push((name.clone(), method.into()));
+                    let job = OwnedObjectPath::try_from(format!("{MANAGER_PATH}/job/42")).unwrap();
+                    server.reply(&header, &job).await.unwrap();
+                }
                 "Get" => {
                     let path = header.path().unwrap().as_str();
-                    let (unit, next, last) = &schedules[path];
                     let body = message.body();
                     let (interface, property): (&str, &str) = body.deserialize().unwrap();
+                    assert_eq!(header.destination().unwrap().as_str(), DESTINATION);
+                    assert_eq!(header.interface().unwrap().as_str(), PROPERTIES);
+                    if path == MANAGER_PATH {
+                        assert_eq!((interface, property), (MANAGER, "SystemState"));
+                        recorded
+                            .lock()
+                            .unwrap()
+                            .push((path.to_owned(), property.to_owned()));
+                        server
+                            .reply(&header, &Variant::new("degraded"))
+                            .await
+                            .unwrap();
+                        continue;
+                    }
+                    let (unit, next, last) = &schedules[path];
                     recorded
                         .lock()
                         .unwrap()
@@ -78,6 +134,15 @@ async fn fake_manager(
                         continue;
                     }
                     let value = match (interface, property) {
+                        (UNIT, "Id") => Variant::new(unit.as_str()),
+                        (UNIT, "LoadState") => Variant::new("loaded"),
+                        (UNIT, "ActiveState") => Variant::new("active"),
+                        (UNIT, "SubState") => Variant::new("running"),
+                        (UNIT, "Description") => Variant::new("fixture"),
+                        (UNIT, "Requires") => {
+                            Variant::new(vec!["hidden-required.service", "missing.service"])
+                        }
+                        (UNIT, "Wants") => Variant::new(vec!["hidden-wanted.service"]),
                         (UNIT, "UnitFileState") => Variant::new("enabled"),
                         (UNIT, "ActiveEnterTimestamp") => Variant::new(1_000_000_u64),
                         (SERVICE, "MainPID") => Variant::new(100_u32),
@@ -96,6 +161,22 @@ async fn fake_manager(
         }
     });
     (client, reads, task)
+}
+
+/// The named probe uses one manager Properties.Get and preserves an observed non-running state.
+#[tokio::test]
+async fn manager_probe_uses_single_system_state_property_read() {
+    let (connection, reads, task) = fake_manager(&[], &[]).await;
+    let state = tokio::time::timeout(QUERY_TIMEOUT, system_state(&connection))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state, "degraded");
+    assert_eq!(
+        *reads.lock().unwrap(),
+        [(MANAGER_PATH.to_string(), "SystemState".to_string())]
+    );
+    task.abort();
 }
 
 /// Verifies that matching and truncated services only trigger reads on the selected row.
@@ -119,10 +200,13 @@ async fn service_enrichment_reads_only_the_selected_page() {
         limit: 1,
         summary_enabled: false,
     };
-    let page = tokio::time::timeout(QUERY_TIMEOUT, list_services(&connection, "apps", &query))
-        .await
-        .unwrap()
-        .unwrap();
+    let page = tokio::time::timeout(
+        QUERY_TIMEOUT,
+        list_services(&connection, "apps", &query, |_| true),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!((page.total, page.returned, page.truncated), (2, 1, true));
     assert_eq!(page.rows[0].unit, "app-a.service");
     assert_eq!(page.rows[0].main_pid, Some(100));
@@ -186,10 +270,13 @@ async fn timer_enrichment_reads_only_selection_fields_before_pagination() {
             sort: sort.to_owned(),
             order: if sort == "last" { "asc" } else { "desc" }.to_owned(),
         };
-        let page = tokio::time::timeout(QUERY_TIMEOUT, list_timers(&connection, "apps", &query))
-            .await
-            .unwrap()
-            .unwrap();
+        let page = tokio::time::timeout(
+            QUERY_TIMEOUT,
+            list_timers(&connection, "apps", &query, |_| true),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(
             (page.total, page.returned, page.truncated),
             (total, 1, true),
@@ -263,24 +350,27 @@ async fn listing_preserves_rows_on_standard_missing_property_replies() {
     };
 
     let page = tokio::time::timeout(QUERY_TIMEOUT, async {
-        let partial = list_services(&connection, "apps", &query).await.unwrap();
+        let partial = list_services(&connection, "apps", &query, |_| true)
+            .await
+            .unwrap();
         assert_eq!(partial.rows[0].unit_file_state, None);
         assert_eq!(partial.rows[0].main_pid, Some(100));
 
         query.name_contains_filter = Some("unloaded".to_owned());
-        let unloaded = list_services(&connection, "apps", &query).await.unwrap();
+        let unloaded = list_services(&connection, "apps", &query, |_| true)
+            .await
+            .unwrap();
         assert_eq!(unloaded.rows[0].unit, "unloaded.service");
         assert_eq!(unloaded.rows[0].active_state, "inactive");
         assert_eq!(unloaded.rows[0].unit_file_state, None);
         assert_eq!(unloaded.rows[0].main_pid, None);
 
         query.name_contains_filter = Some("denied".to_owned());
-        let allowlist = HashSet::from(["apps".to_owned()]);
         query_with(
-            &allowlist,
+            true,
             "apps",
             |_| async { Ok(1234) },
-            |_| async { list_services(&connection, "apps", &query).await },
+            |_| async { list_services(&connection, "apps", &query, |_| true).await },
         )
         .await
     })
@@ -288,5 +378,63 @@ async fn listing_preserves_rows_on_standard_missing_property_replies() {
     .unwrap();
     let err = crate::mcp::rpc::app_error_to_json_rpc(None, page.unwrap_err());
     assert_eq!(err["error"]["data"]["code"], "user_scope_unavailable");
+    task.abort();
+}
+
+/// Verifies the exact unit methods and prevents alias resolution from queuing a job.
+#[tokio::test]
+async fn control_uses_canonical_unit_object_and_fixed_job_mode() {
+    let (connection, reads, task) =
+        fake_manager(&[("approved.service", "active", 0, 0)], &[]).await;
+    for action in [UnitAction::Start, UnitAction::Stop, UnitAction::Restart] {
+        let job = tokio::time::timeout(
+            QUERY_TIMEOUT,
+            control_unit(&connection, "approved.service", action),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(job.as_str(), "/org/freedesktop/systemd1/job/42");
+    }
+    let error = tokio::time::timeout(
+        QUERY_TIMEOUT,
+        control_unit(&connection, "alias.service", UnitAction::Restart),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(matches!(error, QueryError::NonCanonicalUnit));
+    let calls = reads.lock().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|(_, method)| method.as_str())
+            .collect::<Vec<_>>(),
+        ["Id", "Start", "Id", "Stop", "Id", "Restart", "Id"]
+    );
+    task.abort();
+}
+
+/// Omits hidden relationships and retains genuinely missing readable dependencies.
+#[tokio::test]
+async fn status_classifies_only_readable_dependencies() {
+    let (connection, _, task) = fake_manager(&[("primary.service", "active", 0, 0)], &[]).await;
+    let status = tokio::time::timeout(
+        QUERY_TIMEOUT,
+        unit_status(
+            &connection,
+            Some("apps"),
+            "primary.service",
+            true,
+            |dependency| dependency == "missing.service",
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let failures = status["failed_dependencies"].as_array().unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["unit"], "missing.service");
+    assert_eq!(failures[0]["load_state"], "not-found");
     task.abort();
 }
