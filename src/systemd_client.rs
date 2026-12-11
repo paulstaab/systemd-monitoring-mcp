@@ -1829,6 +1829,8 @@ fn read_journal_logs(
         .map_err(|err| AppError::internal(format!("failed to open journald reader: {err}")))?;
 
     if let Some(targets) = targets {
+        // libsystemd ORs repeated values of the same field and ANDs different
+        // fields. Each group matches one owner and any of its permitted units.
         for (index, (owner, units)) in targets.iter().enumerate() {
             if index > 0 {
                 reader.match_or().map_err(journal_filter_error)?;
